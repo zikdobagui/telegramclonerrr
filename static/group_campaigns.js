@@ -151,7 +151,11 @@
     async function api(path = '', options = {}) {
         const response = await fetch('/api/group-campaigns' + path, {cache:'no-store', ...options});
         const result = await response.json();
-        if (!response.ok || !result.success) throw new Error(result.error || 'Não foi possível concluir a operação');
+        if (!response.ok || !result.success) {
+            const error = new Error(result.error || 'Não foi possível concluir a operação');
+            error.code = result.code;
+            throw error;
+        }
         return result;
     }
     const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
@@ -331,6 +335,7 @@
             const logScroll = new Map([...el('campaign-list').querySelectorAll('.gc-history')].map(history => [history.dataset.detail, history.querySelector('.gc-log-list')?.scrollTop || 0]));
             el('campaign-list').innerHTML = data.campaigns.map(task => {
                 const busy = (data.active_worker_ids || []).includes(task.id) || task.status === 'running';
+                const adminRepairBlocked = busy || data.worker_active;
                 const counts = task.counts;
                 rememberEvents(task.id, task.events, task.logs_cleared_through || 0);
                 const perGroup = task.settings.limit_scope === 'group';
@@ -370,7 +375,7 @@
                     ${task.settings.limit_scope === 'task' ? `<form data-settings="${task.id}" class="gc-upload"><div class="form-group"><label>Limite por ciclo de 24h de todos os grupos juntos<input name="daily_limit" type="number" value="${task.settings.daily_limit}" min="1" max="10000" required ${busy ? 'disabled' : ''}></label></div><button class="btn btn-primary" ${busy ? 'disabled' : ''}>Salvar limite</button></form>` : ''}
                     <p class="info gc-note">${counts.unresolved || 0} referências não resolvidas preservadas · ${task.settings.warming ? 'Com aquecimento' : 'Sem aquecimento'} · ${task.settings.dedup === 'task' ? 'Um grupo por lead' : 'Uma vez por grupo'}</p>
                     </div></details>
-                    ${task.groups.some(group => group.channel_id && group.creator) ? `<div class="gc-admin-repair"><button type="button" class="btn btn-primary" data-action="repair-admins" data-id="${task.id}" ${busy || adminRepairs.has(task.id) ? 'disabled' : ''}>${adminRepairs.has(task.id) ? 'Atualizando administradores…' : 'Dar admin total em todos os grupos'}</button></div>` : ''}
+                    ${task.groups.some(group => group.channel_id && group.creator) ? `<div class="gc-admin-repair"><button type="button" class="btn btn-primary" data-action="repair-admins" data-id="${task.id}" ${adminRepairBlocked || adminRepairs.has(task.id) ? 'disabled' : ''}>${adminRepairs.has(task.id) ? 'Atualizando administradores…' : 'Dar admin total em todos os grupos'}</button>${adminRepairBlocked && !adminRepairs.has(task.id) ? '<small>Pause as tarefas de grupos em execução e aguarde os executores pararem.</small>' : ''}</div>` : ''}
                     <details class="gc-group-list" data-detail="groups-${task.id}"><summary>Ver grupos da tarefa <span class="gc-badge">${task.groups.length}</span></summary><div class="gc-group-grid">
                     ${task.groups.map(group => `<details class="gc-group ${group.status === 'error' ? 'gc-group-error' : ''} ${focus?.id === group.id ? 'gc-focused' : ''}" data-detail="group-${group.id}">
                         <summary><span><span class="gc-group-title">${esc(group.title)}</span><small>${group.members?.count != null ? `${Number(group.members.count).toLocaleString('pt-BR')} membros no grupo · ` : ''}${group.added} adicionados pela tarefa · cota usada no ciclo: ${group.today}${task.settings.limit_scope === 'group' ? '/' + group.daily_limit : ''}</small>${group.status === 'error' ? `<span class="gc-group-error-message" role="status">${esc(group.review_label || 'Grupo indisponível')}: ${esc(group.error || 'Revise o acesso e as permissões deste grupo.')}</span>` : ''}${perGroup ? progress(group.today_added || 0, group.daily_limit, 'Meta do grupo · 24 horas') : ''}${group.quota_resets_at ? `<small>Ciclo renova em ${esc(new Date(group.quota_resets_at * 1000).toLocaleString('pt-BR'))}</small>` : '<small>O ciclo de 24h começa na primeira tentativa.</small>'}${group.unconfirmed ? `<small class="gc-reserved">${group.unconfirmed} sem confirmação · não bloqueiam novas adições</small>` : ''}${group.today > (group.today_added || 0) ? `<small class="gc-reserved">${group.today - (group.today_added || 0)} vaga(s) reservada(s) por envios em andamento</small>` : ''}</span><span class="gc-badge ${esc(group.status)}">${esc(group.status === 'error' ? group.review_label || 'Grupo indisponível' : labels[group.status] || group.status)}</span><i class="fas fa-chevron-down" aria-hidden="true"></i></summary>
@@ -605,6 +610,10 @@
                             try {
                                 await api(`/${id}/groups/${group.id}/repair-admins`, {method:'POST'});
                             } catch (error) {
+                                if (error.code === 'admin_repair_busy') {
+                                    notice(error.message, true);
+                                    return;
+                                }
                                 failures.push(`${group.title}: ${error.message}`);
                             }
                         }

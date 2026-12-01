@@ -2835,7 +2835,8 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             store = store_for(username)
             task = store.get(cid)
             if task['status'] == 'running' or worker_busy(username):
-                raise ValueError('Pause e aguarde a tarefa terminar antes de reparar os administradores.')
+                return jsonify(success=False, code='admin_repair_busy',
+                               error='Pause as tarefas de grupos em execução e aguarde os executores pararem antes de dar admin total.'), 409
             if username in group_actions_busy:
                 raise ValueError('Aguarde a operação atual deste grupo terminar.')
             group = next((item for item in store.groups(cid) if item['id'] == gid), None)
