@@ -10,10 +10,28 @@ from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 
 from flask import Flask
-from group_campaigns import CampaignStore, TelegramCampaignGateway, campaign_loop, register_campaign_routes
+from group_campaigns import (CampaignStore, TelegramCampaignGateway, admin_repair_error,
+                             campaign_loop, creator_session_available,
+                             has_full_group_admin_rights, register_campaign_routes)
 
 
 class InviteResultTests(unittest.IsolatedAsyncioTestCase):
+    def test_admin_repair_accepts_waiting_creator_sessions(self):
+        self.assertTrue(creator_session_available({'active': True, 'status': 'flood'}))
+        self.assertTrue(creator_session_available({'active': True, 'status': 'waiting'}))
+        self.assertFalse(creator_session_available({'active': True, 'status': 'corrupted'}))
+        self.assertFalse(creator_session_available(None))
+
+    def test_admin_repair_skips_admins_that_already_have_full_group_rights(self):
+        rights = SimpleNamespace(**{field: True for field in __import__('group_campaigns').GROUP_ADMIN_RIGHTS})
+        self.assertTrue(has_full_group_admin_rights(SimpleNamespace(admin_rights=rights)))
+        rights.add_admins = False
+        self.assertFalse(has_full_group_admin_rights(SimpleNamespace(admin_rights=rights)))
+
+    def test_admin_repair_translates_spam_restriction(self):
+        error = RuntimeError("You're spamreported, you can't create channels or chats")
+        self.assertIn('limitada por spam', admin_repair_error(error))
+
     async def test_expired_link_is_renewed_once_for_parallel_sessions_and_persisted(self):
         from telethon.errors import InviteHashExpiredError
         gateway = TelegramCampaignGateway({}, {}, ())

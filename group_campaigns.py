@@ -1139,6 +1139,33 @@ async def grant_full_group_admin(client, peer, user, rank=''):
     await client(EditAdminRequest(channel=peer, user_id=user, admin_rights=rights, rank=rank))
 
 
+GROUP_ADMIN_RIGHTS = (
+    'change_info', 'delete_messages', 'ban_users', 'invite_users',
+    'pin_messages', 'add_admins', 'anonymous', 'manage_call', 'other',
+    'manage_topics', 'post_stories', 'edit_stories', 'delete_stories',
+    'manage_direct_messages', 'manage_ranks', 'manage_linked_peers',
+    'manage_welcome_messages',
+)
+
+
+def has_full_group_admin_rights(participant):
+    rights = getattr(participant, 'admin_rights', None)
+    return rights is not None and all(getattr(rights, field, False) for field in GROUP_ADMIN_RIGHTS)
+
+
+def creator_session_available(info):
+    status = str((info or {}).get('status') or 'active').lower()
+    return bool(info and info.get('active', True)
+                and status not in {'invalid', 'corrupted', 'disconnected', 'banned'})
+
+
+def admin_repair_error(error):
+    detail = str(error)
+    if 'spamreported' in detail.replace(' ', '').lower() or type(error).__name__ == 'UserRestrictedError':
+        return 'A conta criadora está limitada por spam no Telegram. Verifique a conta no @SpamBot e tente novamente.'
+    return detail or type(error).__name__
+
+
 async def repair_group_admins(client, peer):
     from telethon.tl.functions.channels import GetParticipantRequest
     from telethon.tl.types import ChannelParticipantCreator, ChannelParticipantAdmin, ChannelParticipantsAdmins
@@ -1148,18 +1175,25 @@ async def repair_group_admins(client, peer):
         raise ValueError('A sessão criadora não é mais dona deste grupo no Telegram.')
 
     updated = 0
+    unchanged = 0
     errors = []
     async for user in client.iter_participants(peer, filter=ChannelParticipantsAdmins()):
         participant = user.participant
         if not isinstance(participant, ChannelParticipantAdmin):
+            continue
+        if has_full_group_admin_rights(participant):
+            unchanged += 1
             continue
         try:
             await grant_full_group_admin(client, peer, user, participant.rank or '')
             updated += 1
         except Exception as error:
             account = f'@{user.username}' if user.username else str(user.id)
-            errors.append(f'{account}: {error}')
-    return {'updated': updated, 'errors': errors}
+            message = admin_repair_error(error)
+            errors.append(f'{account}: {message}')
+            if 'limitada por spam' in message:
+                break
+    return {'updated': updated, 'unchanged': unchanged, 'errors': errors}
 
 
 class TelegramCampaignGateway:
@@ -2864,7 +2898,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             manager = get_sessions(username)
             info = next((row for row in manager.load_sessions(force_reload=True)
                          if row['session_name'] == creator), None)
-            if not info or not info.get('active', True) or info.get('status', 'active') != 'active' or manager.is_session_flooded(creator):
+            if not creator_session_available(info):
                 raise ValueError('A sessão criadora está indisponível.')
             api = get_api()
             if not all(api):
@@ -2884,7 +2918,10 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
 
         try:
             result = asyncio.run(run())
-            message = f"{result['updated']} administrador(es) atualizado(s)."
+            message = f"{result['updated']} administrador(es) atualizado(s)"
+            if result.get('unchanged'):
+                message += f" e {result['unchanged']} já estava(m) com admin total"
+            message += '.'
             if result['errors']:
                 message += ' Falhas: ' + '; '.join(result['errors'])
             store.event(cid, f"Grupo {group['slot']}: {message}")
