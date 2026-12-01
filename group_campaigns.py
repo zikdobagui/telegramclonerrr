@@ -2365,6 +2365,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
     known_users = set()
     guard = threading.RLock()
     group_actions_busy = set()
+    admin_repair_jobs = {}
     runtimes = {}
     worker_sessions = {}
     connection_pools = {}
@@ -2934,6 +2935,105 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             with guard:
                 group_actions_busy.discard(username)
                 refresh_worker_lock(username)
+
+    @app.route('/api/group-campaigns/<int:cid>/repair-admins', methods=['POST', 'GET'])
+    @endpoint
+    def campaign_repair_all_admins_api(cid):
+        username = session['username']
+        key = (username, cid)
+        if request.method == 'GET':
+            with guard:
+                job = admin_repair_jobs.get(key)
+                if not job:
+                    raise ValueError('Nenhum reparo de administradores foi iniciado para esta tarefa.')
+                return jsonify(success=True, **job)
+
+        with guard:
+            store = store_for(username)
+            task = store.get(cid)
+            current = admin_repair_jobs.get(key)
+            if current and current['status'] == 'running':
+                return jsonify(success=True, **current)
+            if task['status'] == 'running' or worker_busy(username, cid):
+                return jsonify(success=False, code='admin_repair_busy',
+                               error='Pause esta tarefa e aguarde o executor dela parar antes de dar admin total.'), 409
+            groups = [group for group in store.groups(cid)
+                      if all(group.get(field) for field in ('channel_id', 'access_hash', 'creator'))]
+            if not groups:
+                raise ValueError('Esta tarefa não possui grupos criados para reparar.')
+            locks = get_locks(username)
+            conflicts = (
+                ('group_visibility', 'Aguarde a verificação de grupos terminar.'),
+                ('warming', 'Aguarde o aquecimento terminar.'),
+                ('addition', 'Aguarde a adição de membros terminar.'),
+                ('group_factory', 'Aguarde a criação de grupos terminar.'),
+            )
+            for lock_name, message in conflicts:
+                if locks.get(lock_name):
+                    raise ValueError(message)
+            if locks.get('active_tasks'):
+                raise ValueError('Aguarde as tarefas de adição terminarem.')
+            manager = get_sessions(username)
+            saved = {row['session_name']: row for row in manager.load_sessions(force_reload=True)}
+            api = get_api()
+            if not all(api):
+                raise ValueError('Configure sua API primeiro.')
+            job = {
+                'status': 'running', 'total': len(groups), 'completed': 0,
+                'successful': 0, 'updated': 0, 'unchanged': 0, 'failures': [],
+            }
+            admin_repair_jobs[key] = job
+            group_actions_busy.add(username)
+            set_lock('group_campaign', True, username=username)
+
+        def work():
+            try:
+                for group in groups:
+                    failure = ''
+                    result = None
+                    info = saved.get(group['creator'])
+                    if not creator_session_available(info):
+                        failure = 'Sessão criadora indisponível.'
+                    else:
+                        try:
+                            with guard:
+                                pool = connection_pools.get(username)
+                                if pool is None:
+                                    pool = connection_pools[username] = CampaignConnectionPool()
+                            gateway = pool.attach(TelegramCampaignGateway(
+                                get_paths(username), {group['creator']: info}, api))
+
+                            async def run():
+                                try:
+                                    return await gateway.repair_admins(group)
+                                finally:
+                                    await gateway.close()
+
+                            result = asyncio.run(run())
+                            if result['errors']:
+                                failure = '; '.join(result['errors'])
+                        except Exception as error:
+                            failure = admin_repair_error(error)
+                    with guard:
+                        job['completed'] += 1
+                        if result:
+                            job['updated'] += result['updated']
+                            job['unchanged'] += result.get('unchanged', 0)
+                        if failure:
+                            job['failures'].append(f"{group['title']}: {failure}")
+                        else:
+                            job['successful'] += 1
+                    store.event(cid, f"Grupo {group['slot']}: " + (
+                        f"reparo de administradores concluído ({result['updated']} atualizado(s), {result.get('unchanged', 0)} já completo(s))."
+                        if not failure else f"reparo de administradores incompleto: {failure}"))
+            finally:
+                with guard:
+                    job['status'] = 'complete'
+                    group_actions_busy.discard(username)
+                    refresh_worker_lock(username)
+
+        threading.Thread(target=work, name=f'admin-repair-{username}-{cid}', daemon=True).start()
+        return jsonify(success=True, **job), 202
 
     @app.route('/api/group-campaigns/<int:cid>/groups/<int:gid>/ownership', defaults={'check_only': False}, methods=['POST'])
     @app.route('/api/group-campaigns/<int:cid>/groups/<int:gid>/ownership/check', defaults={'check_only': True}, methods=['POST'])

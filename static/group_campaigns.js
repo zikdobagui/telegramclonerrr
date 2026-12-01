@@ -604,20 +604,14 @@
                         if (!window.confirm(`Dar todas as permissões aos administradores atuais de todos os grupos já criados da tarefa "${task.name}"?`)) return;
                         adminRepairs.add(id);
                         button.textContent = 'Atualizando administradores…';
-                        const groups = task.groups.filter(group => group.channel_id && group.creator);
-                        const failures = [];
-                        for (const group of groups) {
-                            try {
-                                await api(`/${id}/groups/${group.id}/repair-admins`, {method:'POST'});
-                            } catch (error) {
-                                if (error.code === 'admin_repair_busy') {
-                                    notice(error.message, true);
-                                    return;
-                                }
-                                failures.push(`${group.title}: ${error.message}`);
-                            }
+                        let result = await api(`/${id}/repair-admins`, {method:'POST'});
+                        while (result.status === 'running') {
+                            button.textContent = `Atualizando ${result.completed}/${result.total}…`;
+                            await new Promise(resolve => setTimeout(resolve, 1000));
+                            result = await api(`/${id}/repair-admins`);
                         }
-                        notice(`Reparo concluído em ${groups.length - failures.length} de ${groups.length} grupo(s). ${failures.join(' · ')}`.trim(), failures.length > 0);
+                        const message = `Reparo concluído em ${result.successful} de ${result.total} grupo(s). ${result.updated} admin(s) atualizado(s) e ${result.unchanged} já completo(s). ${result.failures.join(' · ')}`.trim();
+                        notice(message, result.failures.length > 0);
                     } finally {
                         adminRepairs.delete(id);
                         button.disabled = false;

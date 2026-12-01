@@ -2027,10 +2027,17 @@ class CampaignApiTests(unittest.TestCase):
             try:
                 self.assertEqual(self.client.post(f'/api/group-campaigns/{running}/start').status_code, 200)
                 self.assertTrue(started.wait(5))
-                response = self.client.post(
-                    f"/api/group-campaigns/{target}/groups/{group['id']}/repair-admins")
-                self.assertEqual(response.status_code, 200, response.json)
+                response = self.client.post(f"/api/group-campaigns/{target}/repair-admins")
+                self.assertEqual(response.status_code, 202, response.json)
+                deadline = __import__('time').monotonic() + 5
+                while __import__('time').monotonic() < deadline:
+                    response = self.client.get(f"/api/group-campaigns/{target}/repair-admins")
+                    if response.json['status'] == 'complete':
+                        break
+                    __import__('time').sleep(.01)
+                self.assertEqual(response.json['status'], 'complete')
                 self.assertEqual(response.json['updated'], 1)
+                self.assertEqual(response.json['successful'], 1)
                 active = self.client.get('/api/group-campaigns').json['active_worker_ids']
                 self.assertIn(running, active)
             finally:
@@ -2047,6 +2054,38 @@ class CampaignApiTests(unittest.TestCase):
         script = (Path(__file__).parents[1] / 'static' / 'group_campaigns.js').read_text(encoding='utf-8')
         self.assertIn('const adminRepairBlocked = busy;', script)
         self.assertNotIn('const adminRepairBlocked = busy || data.worker_active;', script)
+
+    def test_bulk_admin_repair_reports_partial_failures_without_http_errors(self):
+        self.login('alice')
+        cid = self.client.post('/api/group-campaigns', json={
+            'name': 'Bulk repair', 'count': 2, 'sessions': ['one.session']}).json['id']
+        store = CampaignStore(str(Path(self.temp.name) / 'alice'))
+        groups = store.groups(cid)
+        for index, group in enumerate(groups, 1):
+            store.group_update(group['id'], status='ready', channel_id=str(40 + index),
+                               access_hash=str(120 + index), creator='one.session')
+        gateway = SimpleNamespace(
+            repair_admins=AsyncMock(side_effect=[
+                {'updated': 2, 'unchanged': 1, 'errors': []},
+                {'updated': 0, 'unchanged': 0, 'errors': ['Conta limitada pelo Telegram.']},
+            ]),
+            close=AsyncMock())
+        with patch('group_campaigns.TelegramCampaignGateway', return_value=gateway):
+            response = self.client.post(f'/api/group-campaigns/{cid}/repair-admins')
+            self.assertEqual(response.status_code, 202, response.json)
+            deadline = __import__('time').monotonic() + 5
+            while __import__('time').monotonic() < deadline:
+                response = self.client.get(f'/api/group-campaigns/{cid}/repair-admins')
+                if response.json['status'] == 'complete':
+                    break
+                __import__('time').sleep(.01)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json['status'], 'complete')
+            self.assertEqual(response.json['completed'], 2)
+            self.assertEqual(response.json['successful'], 1)
+            self.assertEqual(response.json['updated'], 2)
+            self.assertEqual(response.json['unchanged'], 1)
+            self.assertEqual(len(response.json['failures']), 1)
 
     def test_start_and_pause_control_worker_without_telegram(self):
         self.login('alice')
