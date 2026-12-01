@@ -5,7 +5,7 @@ requests
 flask
 flask-socketio
 pyjwt
-telethon
+telethon>=1.46.0,<2
 cryptg
 aiohttp
 python-dotenv

@@ -234,7 +234,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         from group_campaigns import session_restriction
         self.assertTrue(session_restriction(FloodWaitError(None, capture=42)))
 
-    async def test_admin_promotion_uses_creator_and_limited_rights(self):
+    async def test_admin_promotion_uses_creator_and_full_rights(self):
         from telethon.tl.types import InputUser
         gateway = TelegramCampaignGateway({}, {}, ())
         client = AsyncMock()
@@ -245,7 +245,13 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         gateway.peer.assert_awaited_once_with(group, 'owner.session')
         request = client.await_args.args[0]
         self.assertTrue(request.admin_rights.ban_users)
-        self.assertFalse(request.admin_rights.add_admins)
+        self.assertTrue(request.admin_rights.add_admins)
+        self.assertTrue(request.admin_rights.manage_topics)
+        self.assertTrue(request.admin_rights.post_stories)
+        self.assertTrue(request.admin_rights.manage_direct_messages)
+        self.assertTrue(request.admin_rights.manage_ranks)
+        self.assertTrue(request.admin_rights.manage_linked_peers)
+        self.assertTrue(request.admin_rights.manage_welcome_messages)
         client.get_input_entity.assert_awaited_once_with('@example_user')
 
     async def test_member_count_uses_full_channel_and_does_not_guess_missing_count(self):

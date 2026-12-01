@@ -383,7 +383,7 @@
                             <div class="form-group"><label>Nome do novo grupo<input name="title" value="${esc(group.title)}" maxlength="100" ${busy ? 'disabled' : ''}></label></div>
                             <div class="form-group"><label>Link de um grupo existente (opcional)<input name="reference" placeholder="https://t.me/+..." ${busy ? 'disabled' : ''}></label><small>Deixe vazio para criar um novo grupo quando iniciar a tarefa.</small></div>
                             <button class="btn btn-primary" name="action" value="replace" ${busy ? 'disabled' : ''}>Substituir grupo</button><button class="btn btn-primary" name="action" value="replace-banned" ${busy ? 'disabled' : ''}>Trocar grupo banido</button><small>A troca afeta apenas este grupo da tarefa. O grupo anterior não será excluído do Telegram.</small></details>
-                        </form>${ownershipControls(task, group, busy)}${deletionControls(task, group, busy)}</div>
+                        </form>${group.channel_id && group.creator ? `<div class="gc-admin-repair"><button type="button" class="btn btn-primary" data-action="repair-admins" data-id="${task.id}" data-group-id="${group.id}" ${busy ? 'disabled' : ''}>Dar admin total</button><small>A sessão criadora reaplica todas as permissões aos administradores atuais deste grupo.</small></div>` : ''}${ownershipControls(task, group, busy)}${deletionControls(task, group, busy)}</div>
                     </details>`).join('')}</div></details>
                     <details class="gc-history" data-detail="events-${task.id}"><summary><span>Central de logs</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar sessão, grupo ou mensagem…" aria-label="Buscar nos logs" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar tipo de evento">${[['','Todos os eventos'],['info','Etapas'],['success','Sucessos'],['warning','Atenção'],['waiting','Esperas']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os logs desta tarefa. Novos eventos continuam ao vivo.">Limpar logs</button></div><p class="gc-history-help">Mais recentes primeiro · até 500 eventos · atualização ao vivo</p><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id))}</div></details>
                     </div>
@@ -587,6 +587,20 @@
                     } finally {
                         button.disabled = false;
                         button.textContent = 'Atualizar membros';
+                    }
+                    return;
+                }
+                if (button.dataset.action === 'repair-admins') {
+                    const task = snapshot.campaigns.find(task => task.id === id);
+                    const group = task.groups.find(group => group.id === Number(button.dataset.groupId));
+                    try {
+                        if (!window.confirm(`Dar todas as permissões aos administradores atuais de "${group.title}" usando a sessão criadora?`)) return;
+                        button.textContent = 'Atualizando administradores…';
+                        const result = await api(`/${id}/groups/${group.id}/repair-admins`, {method:'POST'});
+                        notice(result.message, Boolean(result.errors.length));
+                    } finally {
+                        button.disabled = false;
+                        button.textContent = 'Dar admin total';
                     }
                     return;
                 }

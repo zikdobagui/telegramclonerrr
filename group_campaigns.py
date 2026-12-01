@@ -1124,6 +1124,44 @@ class CampaignStore:
             return result
 
 
+async def grant_full_group_admin(client, peer, user, rank=''):
+    from telethon.tl.functions.channels import EditAdminRequest
+    from telethon.tl.types import ChatAdminRights
+
+    rights = ChatAdminRights(
+        change_info=True, post_messages=True, edit_messages=True,
+        delete_messages=True, ban_users=True, invite_users=True,
+        pin_messages=True, add_admins=True, anonymous=True, manage_call=True,
+        other=True, manage_topics=True, post_stories=True, edit_stories=True,
+        delete_stories=True, manage_direct_messages=True, manage_ranks=True,
+        manage_linked_peers=True, manage_welcome_messages=True,
+    )
+    await client(EditAdminRequest(channel=peer, user_id=user, admin_rights=rights, rank=rank))
+
+
+async def repair_group_admins(client, peer):
+    from telethon.tl.functions.channels import GetParticipantRequest
+    from telethon.tl.types import ChannelParticipantCreator, ChannelParticipantAdmin, ChannelParticipantsAdmins
+
+    current = await client(GetParticipantRequest(peer, 'me'))
+    if not isinstance(current.participant, ChannelParticipantCreator):
+        raise ValueError('A sessão criadora não é mais dona deste grupo no Telegram.')
+
+    updated = 0
+    errors = []
+    async for user in client.iter_participants(peer, filter=ChannelParticipantsAdmins()):
+        participant = user.participant
+        if not isinstance(participant, ChannelParticipantAdmin):
+            continue
+        try:
+            await grant_full_group_admin(client, peer, user, participant.rank or '')
+            updated += 1
+        except Exception as error:
+            account = f'@{user.username}' if user.username else str(user.id)
+            errors.append(f'{account}: {error}')
+    return {'updated': updated, 'errors': errors}
+
+
 class TelegramCampaignGateway:
     def __init__(self, paths, sessions, api):
         self.paths, self.sessions, self.api = paths, sessions, api
@@ -1325,15 +1363,11 @@ class TelegramCampaignGateway:
         )
 
     async def promote_admin(self, group, username):
-        from telethon.tl.functions.channels import EditAdminRequest
-        from telethon.tl.types import ChatAdminRights
         client, peer = await self.peer(group, group['creator'])
         user = await client.get_input_entity('@' + username)
         if not getattr(user, 'user_id', None):
             raise ValueError('O administrador deve ser um usuário do Telegram')
-        await client(EditAdminRequest(channel=peer, user_id=user, admin_rights=ChatAdminRights(
-            change_info=True, delete_messages=True, ban_users=True,
-            invite_users=True, pin_messages=True, manage_call=True), rank='Administrador'))
+        await grant_full_group_admin(client, peer, user, 'Administrador')
 
     async def transfer_ownership(self, group, username, password, before_send):
         from telethon import functions, utils
@@ -2788,6 +2822,59 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             message = str(error) or 'Não foi possível remover as contas excluídas.'
             store.event(cid, f"Grupo {group['slot']}: falha ao remover contas excluídas: {message}")
             return jsonify(success=False, error=message), 400
+        finally:
+            with guard:
+                group_actions_busy.discard(username)
+                set_lock('group_campaign', False, username=username)
+
+    @app.route('/api/group-campaigns/<int:cid>/groups/<int:gid>/repair-admins', methods=['POST'])
+    @endpoint
+    def campaign_repair_admins_api(cid, gid):
+        username = session['username']
+        with guard:
+            store = store_for(username)
+            task = store.get(cid)
+            if task['status'] == 'running' or worker_busy(username):
+                raise ValueError('Pause e aguarde a tarefa terminar antes de reparar os administradores.')
+            if username in group_actions_busy:
+                raise ValueError('Aguarde a operação atual deste grupo terminar.')
+            group = next((item for item in store.groups(cid) if item['id'] == gid), None)
+            if not group or not all(group.get(key) for key in ('channel_id', 'access_hash', 'creator')):
+                raise ValueError('O grupo ainda não foi criado ou vinculado.')
+            if group['deletion_status'] in {'pending', 'unknown'}:
+                raise ValueError('Resolva a exclusão pendente antes de reparar os administradores.')
+            allowed, message = check_lock('group_factory', username=username)
+            if not allowed or get_locks(username).get('extraction'):
+                raise ValueError(message if not allowed else 'Aguarde a extração terminar.')
+            manager = get_sessions(username)
+            creator = group['creator']
+            info = next((row for row in manager.load_sessions(force_reload=True)
+                         if row['session_name'] == creator), None)
+            if not info or not info.get('active', True) or info.get('status', 'active') != 'active' or manager.is_session_flooded(creator):
+                raise ValueError('A sessão criadora está indisponível.')
+            api = get_api()
+            if not all(api):
+                raise ValueError('Configure sua API primeiro.')
+            gateway = TelegramCampaignGateway(get_paths(username), {creator: info}, api)
+            set_lock('group_campaign', True, username=username)
+            group_actions_busy.add(username)
+
+        async def run():
+            try:
+                client, peer = await gateway.peer(group, creator)
+                return await repair_group_admins(client, peer)
+            finally:
+                await gateway.close()
+
+        try:
+            result = asyncio.run(run())
+            message = f"{result['updated']} administrador(es) atualizado(s)."
+            if result['errors']:
+                message += ' Falhas: ' + '; '.join(result['errors'])
+            store.event(cid, f"Grupo {group['slot']}: {message}")
+            return jsonify(success=not result['errors'], message=message, **result), 400 if result['errors'] else 200
+        except Exception as error:
+            return jsonify(success=False, error=str(error)), 400
         finally:
             with guard:
                 group_actions_busy.discard(username)

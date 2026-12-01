@@ -123,6 +123,9 @@
 #comingSoon .gc-ownership { margin-top:12px; padding-top:12px; border-top:1px solid #475569; }
 #comingSoon .gc-ownership summary { cursor:pointer; font-weight:600; }
 #comingSoon .gc-ownership .gc-badge { color:#fbbf24; }
+#comingSoon .gc-admin-repair { margin-top:12px; padding-top:12px; border-top:1px solid #475569; }
+#comingSoon .gc-admin-repair .btn { margin-bottom:6px; }
+#comingSoon .gc-admin-repair small { display:block; }
 #comingSoon .gc-owner-confirm { display:flex; align-items:flex-start; gap:8px; margin:12px 0; }
 #comingSoon .gc-owner-confirm input { width:auto; flex-shrink:0; margin-top:3px; }
 #comingSoon .gc-history { margin-top:6px; padding-top:2px; }
