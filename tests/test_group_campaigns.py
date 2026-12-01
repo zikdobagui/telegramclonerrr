@@ -1607,15 +1607,20 @@ class CampaignApiTests(unittest.TestCase):
 
         class Sessions:
             def load_sessions(self, **kwargs):
-                return [{'session_name': 'one.session', 'active': True}]
+                return [
+                    {'session_name': 'one.session', 'active': True},
+                    {'session_name': 'two.session', 'active': True},
+                ]
 
             def is_session_flooded(self, name):
                 return False
 
         self.worker_idle = threading.Event()
         self.worker_idle.set()
+        self.lock_state = {}
 
         def set_test_lock(kind, active, **kwargs):
+            self.lock_state[kind] = active
             if active:
                 self.worker_idle.clear()
             else:
@@ -1625,7 +1630,7 @@ class CampaignApiTests(unittest.TestCase):
                                  lambda username: {'data_dir': str(Path(self.temp.name) / username), 'sessions_dir': self.temp.name},
                                  lambda username: Sessions(), lambda: (1, 'test'),
                                  lambda *args, **kwargs: (True, 'OK'), set_test_lock,
-                                 lambda username: {})
+                                 lambda username: self.lock_state)
         self.client = app.test_client()
 
     def login(self, username):
@@ -1978,6 +1983,52 @@ class CampaignApiTests(unittest.TestCase):
                 for cid in ids:
                     self.client.post(f'/api/group-campaigns/{cid}/pause')
                 self.assertTrue(self.worker_idle.wait(5))
+
+    def test_admin_repair_on_paused_task_ignores_other_task_worker(self):
+        self.login('alice')
+        target = self.client.post('/api/group-campaigns', json={
+            'name': 'Repair', 'sessions': ['one.session']}).json['id']
+        running = self.client.post('/api/group-campaigns', json={
+            'name': 'Running', 'sessions': ['two.session']}).json['id']
+        store = CampaignStore(str(Path(self.temp.name) / 'alice'))
+        group = store.groups(target)[0]
+        store.group_update(group['id'], status='ready', channel_id='42',
+                           access_hash='123', creator='one.session')
+        started = threading.Event()
+
+        async def fake_loop(current_store, task_id, gateway):
+            started.set()
+            while current_store.get(task_id)['status'] == 'running':
+                await asyncio.sleep(.01)
+
+        gateway = SimpleNamespace(
+            peer=AsyncMock(return_value=(AsyncMock(), 'peer')),
+            close=AsyncMock())
+        repaired = {'updated': 1, 'errors': []}
+        with patch('group_campaigns.campaign_loop', fake_loop), \
+                patch('group_campaigns.TelegramCampaignGateway', return_value=gateway), \
+                patch('group_campaigns.repair_group_admins', AsyncMock(return_value=repaired)):
+            try:
+                self.assertEqual(self.client.post(f'/api/group-campaigns/{running}/start').status_code, 200)
+                self.assertTrue(started.wait(5))
+                response = self.client.post(
+                    f"/api/group-campaigns/{target}/groups/{group['id']}/repair-admins")
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['updated'], 1)
+            finally:
+                self.client.post(f'/api/group-campaigns/{running}/pause')
+                deadline = __import__('time').monotonic() + 5
+                while __import__('time').monotonic() < deadline:
+                    active = self.client.get('/api/group-campaigns').json['active_worker_ids']
+                    if running not in active:
+                        break
+                    __import__('time').sleep(.01)
+                self.assertNotIn(running, active)
+
+    def test_admin_repair_button_is_scoped_to_its_task_worker(self):
+        script = (Path(__file__).parents[1] / 'static' / 'group_campaigns.js').read_text(encoding='utf-8')
+        self.assertIn('const adminRepairBlocked = busy;', script)
+        self.assertNotIn('const adminRepairBlocked = busy || data.worker_active;', script)
 
     def test_start_and_pause_control_worker_without_telegram(self):
         self.login('alice')

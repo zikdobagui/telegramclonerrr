@@ -2834,9 +2834,9 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         with guard:
             store = store_for(username)
             task = store.get(cid)
-            if task['status'] == 'running' or worker_busy(username):
+            if task['status'] == 'running' or worker_busy(username, cid):
                 return jsonify(success=False, code='admin_repair_busy',
-                               error='Pause as tarefas de grupos em execução e aguarde os executores pararem antes de dar admin total.'), 409
+                               error='Pause esta tarefa e aguarde o executor dela parar antes de dar admin total.'), 409
             if username in group_actions_busy:
                 raise ValueError('Aguarde a operação atual deste grupo terminar.')
             group = next((item for item in store.groups(cid) if item['id'] == gid), None)
@@ -2844,11 +2844,23 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 raise ValueError('O grupo ainda não foi criado ou vinculado.')
             if group['deletion_status'] in {'pending', 'unknown'}:
                 raise ValueError('Resolva a exclusão pendente antes de reparar os administradores.')
-            allowed, message = check_lock('group_factory', username=username)
-            if not allowed or get_locks(username).get('extraction'):
-                raise ValueError(message if not allowed else 'Aguarde a extração terminar.')
-            manager = get_sessions(username)
             creator = group['creator']
+            locks = get_locks(username)
+            if creator in (locks.get('group_campaign_sessions') or set()):
+                return jsonify(success=False, code='admin_repair_busy',
+                               error='A sessão criadora deste grupo está em uso por outra tarefa. Pause a tarefa que usa essa sessão antes de continuar.'), 409
+            conflicts = (
+                ('group_visibility', 'Aguarde a verificação de grupos terminar.'),
+                ('warming', 'Aguarde o aquecimento terminar.'),
+                ('addition', 'Aguarde a adição de membros terminar.'),
+                ('group_factory', 'Aguarde a criação de grupos terminar.'),
+            )
+            for lock_name, message in conflicts:
+                if locks.get(lock_name):
+                    raise ValueError(message)
+            if locks.get('active_tasks'):
+                raise ValueError('Aguarde as tarefas de adição terminarem.')
+            manager = get_sessions(username)
             info = next((row for row in manager.load_sessions(force_reload=True)
                          if row['session_name'] == creator), None)
             if not info or not info.get('active', True) or info.get('status', 'active') != 'active' or manager.is_session_flooded(creator):
@@ -2881,7 +2893,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         finally:
             with guard:
                 group_actions_busy.discard(username)
-                set_lock('group_campaign', False, username=username)
+                refresh_worker_lock(username)
 
     @app.route('/api/group-campaigns/<int:cid>/groups/<int:gid>/ownership', defaults={'check_only': False}, methods=['POST'])
     @app.route('/api/group-campaigns/<int:cid>/groups/<int:gid>/ownership/check', defaults={'check_only': True}, methods=['POST'])
