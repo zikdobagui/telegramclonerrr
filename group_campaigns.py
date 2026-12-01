@@ -2872,7 +2872,9 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             if result['errors']:
                 message += ' Falhas: ' + '; '.join(result['errors'])
             store.event(cid, f"Grupo {group['slot']}: {message}")
-            return jsonify(success=not result['errors'], message=message, **result), 400 if result['errors'] else 200
+            if result['errors']:
+                return jsonify(success=False, error=message, **result), 400
+            return jsonify(success=True, message=message, **result)
         except Exception as error:
             return jsonify(success=False, error=str(error)), 400
         finally:
