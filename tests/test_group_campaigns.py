@@ -1984,12 +1984,12 @@ class CampaignApiTests(unittest.TestCase):
                     self.client.post(f'/api/group-campaigns/{cid}/pause')
                 self.assertTrue(self.worker_idle.wait(5))
 
-    def test_admin_repair_on_paused_task_ignores_other_task_worker(self):
+    def test_admin_repair_reuses_creator_session_running_in_other_task(self):
         self.login('alice')
         target = self.client.post('/api/group-campaigns', json={
             'name': 'Repair', 'sessions': ['one.session']}).json['id']
         running = self.client.post('/api/group-campaigns', json={
-            'name': 'Running', 'sessions': ['two.session']}).json['id']
+            'name': 'Running', 'sessions': ['one.session']}).json['id']
         store = CampaignStore(str(Path(self.temp.name) / 'alice'))
         group = store.groups(target)[0]
         store.group_update(group['id'], status='ready', channel_id='42',
@@ -2002,12 +2002,10 @@ class CampaignApiTests(unittest.TestCase):
                 await asyncio.sleep(.01)
 
         gateway = SimpleNamespace(
-            peer=AsyncMock(return_value=(AsyncMock(), 'peer')),
+            repair_admins=AsyncMock(return_value={'updated': 1, 'errors': []}),
             close=AsyncMock())
-        repaired = {'updated': 1, 'errors': []}
         with patch('group_campaigns.campaign_loop', fake_loop), \
-                patch('group_campaigns.TelegramCampaignGateway', return_value=gateway), \
-                patch('group_campaigns.repair_group_admins', AsyncMock(return_value=repaired)):
+                patch('group_campaigns.TelegramCampaignGateway', return_value=gateway):
             try:
                 self.assertEqual(self.client.post(f'/api/group-campaigns/{running}/start').status_code, 200)
                 self.assertTrue(started.wait(5))
@@ -2015,6 +2013,8 @@ class CampaignApiTests(unittest.TestCase):
                     f"/api/group-campaigns/{target}/groups/{group['id']}/repair-admins")
                 self.assertEqual(response.status_code, 200, response.json)
                 self.assertEqual(response.json['updated'], 1)
+                active = self.client.get('/api/group-campaigns').json['active_worker_ids']
+                self.assertIn(running, active)
             finally:
                 self.client.post(f'/api/group-campaigns/{running}/pause')
                 deadline = __import__('time').monotonic() + 5

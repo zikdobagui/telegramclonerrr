@@ -1369,6 +1369,10 @@ class TelegramCampaignGateway:
             raise ValueError('O administrador deve ser um usuário do Telegram')
         await grant_full_group_admin(client, peer, user, 'Administrador')
 
+    async def repair_admins(self, group):
+        client, peer = await self.peer(group, group['creator'])
+        return await repair_group_admins(client, peer)
+
     async def transfer_ownership(self, group, username, password, before_send):
         from telethon import functions, utils
         from telethon.password import compute_check
@@ -2846,9 +2850,6 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 raise ValueError('Resolva a exclusão pendente antes de reparar os administradores.')
             creator = group['creator']
             locks = get_locks(username)
-            if creator in (locks.get('group_campaign_sessions') or set()):
-                return jsonify(success=False, code='admin_repair_busy',
-                               error='A sessão criadora deste grupo está em uso por outra tarefa. Pause a tarefa que usa essa sessão antes de continuar.'), 409
             conflicts = (
                 ('group_visibility', 'Aguarde a verificação de grupos terminar.'),
                 ('warming', 'Aguarde o aquecimento terminar.'),
@@ -2868,14 +2869,16 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             api = get_api()
             if not all(api):
                 raise ValueError('Configure sua API primeiro.')
-            gateway = TelegramCampaignGateway(get_paths(username), {creator: info}, api)
+            pool = connection_pools.get(username)
+            if pool is None:
+                pool = connection_pools[username] = CampaignConnectionPool()
+            gateway = pool.attach(TelegramCampaignGateway(get_paths(username), {creator: info}, api))
             set_lock('group_campaign', True, username=username)
             group_actions_busy.add(username)
 
         async def run():
             try:
-                client, peer = await gateway.peer(group, creator)
-                return await repair_group_admins(client, peer)
+                return await gateway.repair_admins(group)
             finally:
                 await gateway.close()
 
