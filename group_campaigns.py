@@ -1743,7 +1743,7 @@ class TelegramCampaignGateway:
         from telethon import utils
         from telethon.tl.types import InputUser, PeerUser
         from telethon.tl.functions.contacts import ResolveUsernameRequest
-        from telethon.tl.functions.channels import GetParticipantsRequest, JoinChannelRequest
+        from telethon.tl.functions.channels import GetParticipantsRequest
         from telethon.tl.types import ChannelParticipantsSearch
         from telethon.errors import UserIdInvalidError, InputUserDeactivatedError
         audit = getattr(self, 'audit', lambda message: None)
@@ -1792,23 +1792,44 @@ class TelegramCampaignGateway:
                     audit(f'Sessão {name}: o hash exportado não foi aceito; consultando o grupo de origem para atualizar a referência.')
             source = payload.get('source_group_link')
             if source and expected:
-                source_peer = await asyncio.wait_for(self.resolve(client, source), timeout=45)
-                for offset in range(0, 10000, 200):
-                    page = await asyncio.wait_for(client(GetParticipantsRequest(
-                        source_peer, ChannelParticipantsSearch(''), offset, 200, 0)), timeout=45)
-                    for entity in getattr(page, 'users', ()):
-                        if getattr(entity, 'id', None) == expected:
-                            user = checked(entity)
-                            audit(f'Sessão {name}: referência do contato atualizada a partir do grupo de origem.')
-                            return user
-                    users = getattr(page, 'users', ())
-                    if len(users) < 200 or (isinstance(getattr(page, 'count', None), int) and offset + len(users) >= page.count):
-                        break
-                raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes do grupo de origem acessível por esta sessão.')
+                try:
+                    audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')
+                    source_peer = await asyncio.wait_for(self.resolve(client, source), timeout=60)
+                    offset = 0
+                    seen = set()
+                    while True:
+                        page = await asyncio.wait_for(client(GetParticipantsRequest(
+                            source_peer, ChannelParticipantsSearch(''), offset, 200, 0)), timeout=60)
+                        users = list(getattr(page, 'users', ()))
+                        for entity in users:
+                            if getattr(entity, 'id', None) == expected:
+                                user = checked(entity)
+                                audit(f'Sessão {name}: referência do contato atualizada a partir do grupo de origem.')
+                                return user
+                        next_offset = offset + len(users)
+                        if not users or len(users) < 200 or next_offset <= offset or next_offset in seen:
+                            break
+                        seen.add(next_offset)
+                        offset = next_offset
+                    raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes retornados pelo grupo de origem.')
+                except (TimeoutError, LeadReferenceInvalidError, InputUserDeactivatedError):
+                    raise
+                except Exception as error:
+                    # Preserve the actual source-access error in campaign logs;
+                    # do not disguise invite/link/session failures as a bad user hash.
+                    raise LeadReferenceInvalidError(
+                        f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
+                    ) from error
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
-            raise LeadReferenceInvalidError('Não foi possível obter um ID/access_hash válido nesta sessão. O arquivo pode ter sido extraído por outra conta; informe um username válido ou um hash válido para esta conta.') from error
+            source = payload.get('source_group_link')
+            source_error = f' Falha ao atualizar pela origem: {type(error).__name__}: {str(error)[:240]}' if source else ''
+            raise LeadReferenceInvalidError(
+                'Não foi possível obter um ID/access_hash válido nesta sessão. ' +
+                ('A consulta pela origem também não forneceu uma referência válida.' if source else 'O arquivo pode ter sido extraído por outra conta; informe um username válido ou um hash válido para esta conta.') +
+                source_error
+            ) from error
         raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta.')
 
     async def invite(self, group, name, payload, reserve_identity):

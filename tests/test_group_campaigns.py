@@ -168,6 +168,21 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         gateway.resolve.assert_awaited_once_with(client, 'https://t.me/source')
         self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
 
+    async def test_source_group_failure_is_reported_instead_of_misleading_hash_error(self):
+        from telethon.tl.types import InputUser
+        from group_campaigns import LeadReferenceInvalidError
+        gateway = TelegramCampaignGateway({}, {}, ())
+        client = AsyncMock()
+        client.get_input_entity.side_effect = ValueError('not cached')
+        client.get_entity.side_effect = ValueError('hash rejected')
+        gateway.resolve = AsyncMock(side_effect=RuntimeError('user is not a member'))
+        with self.assertRaises(LeadReferenceInvalidError) as raised:
+            await gateway.resolve_lead(client, 'one', {
+                'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
+            })
+        self.assertIn('grupo de origem', str(raised.exception))
+        self.assertIn('user is not a member', str(raised.exception))
+
     async def test_confirmation_uses_healthy_session_when_owner_is_frozen(self):
         from telethon.errors import FrozenMethodInvalidError
         from telethon.tl.types import InputUser
