@@ -151,19 +151,20 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             await gateway.invite({}, 'one', {'id': 123, 'access_hash': 456}, lambda uid: True)
         self.assertEqual(client.await_count, 1)
 
-    async def test_source_user_references_are_cached_per_session(self):
-        from telethon.tl.types import User
+    async def test_lead_resolution_never_joins_or_scans_source_group(self):
+        from telethon.tl.types import InputUser
+        from group_campaigns import LeadReferenceInvalidError
         gateway = TelegramCampaignGateway({}, {}, ())
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
-        client.return_value = SimpleNamespace(users=[User(id=123, access_hash=789), User(id=124, access_hash=790)], count=2)
-        gateway.resolve = AsyncMock(return_value='source')
-        source = 'https://t.me/source'
-        first = await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': source})
-        second = await gateway.resolve_lead(client, 'one', {'id': 124, 'source_group_link': source})
-        self.assertEqual((first.access_hash, second.access_hash), (789, 790))
-        self.assertEqual(client.await_count, 1)
-        self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
+        client.get_entity.side_effect = ValueError('hash rejected')
+        with self.assertRaises(LeadReferenceInvalidError):
+            await gateway.resolve_lead(client, 'one', {
+                'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/+privateinvite'
+            })
+        client.get_input_entity.assert_awaited_once()
+        client.get_entity.assert_awaited_once_with(InputUser(123, 456))
+        self.assertEqual(client.await_count, 0)
 
     async def test_confirmation_uses_healthy_session_when_owner_is_frozen(self):
         from telethon.errors import FrozenMethodInvalidError
@@ -189,54 +190,6 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SourceLookupPendingError) as error:
             await gateway.resolve_lead(client, 'one', {'username': 'example'})
         self.assertEqual(error.exception.retry_after, 30)
-
-    async def test_source_timeout_preserves_pages_and_resumes_from_failed_offset(self):
-        from telethon.tl.types import User
-        from group_campaigns import SourceLookupPendingError
-        gateway = TelegramCampaignGateway({}, {}, ())
-        gateway.resolve = AsyncMock(return_value='source-peer')
-        first_page = [User(id=index, access_hash=1000+index) for index in range(1, 201)]
-        client = AsyncMock(side_effect=[SimpleNamespace(users=first_page, count=1000), TimeoutError(),
-                                       SimpleNamespace(users=[User(id=999, access_hash=12345)], count=201)])
-        source = 'https://t.me/source'
-        with self.assertRaises(SourceLookupPendingError):
-            await gateway.source_user(client, 'one', source, 999)
-        state = gateway.source_scan_state[('one', source)]
-        self.assertEqual(state['offset'], 200)
-        self.assertFalse(state['complete'])
-        self.assertEqual(len(gateway.source_users[('one', source)]), 200)
-        with patch('group_campaigns.time.time', return_value=__import__('time').time() + 61):
-            user = await gateway.source_user(client, 'one', source, 999)
-        self.assertEqual(user.access_hash, 12345)
-        self.assertEqual([call.args[0].offset for call in client.await_args_list], [0, 200, 200])
-        gateway.resolve.assert_awaited_once()
-
-    async def test_source_download_concurrency_is_bounded_without_sharing_account_hashes(self):
-        from telethon.tl.types import User
-        from group_campaigns import SourceLookupPendingError
-        gateway = TelegramCampaignGateway({}, {}, ())
-        gateway.resolve = AsyncMock(return_value='source')
-        gate = asyncio.Event()
-        active = peak = 0
-
-        def client_for(hash_value):
-            async def request(request):
-                nonlocal active, peak
-                active += 1
-                peak = max(peak, active)
-                await gate.wait()
-                active -= 1
-                return SimpleNamespace(users=[User(id=123, access_hash=hash_value)], count=1)
-            return AsyncMock(side_effect=request)
-
-        tasks = [asyncio.create_task(gateway.source_user(client_for(100+i), str(i), 'https://t.me/source', 123)) for i in range(3)]
-        await asyncio.sleep(0)
-        with self.assertRaises(SourceLookupPendingError):
-            await gateway.source_user(client_for(999), 'four', 'https://t.me/source', 123)
-        gate.set()
-        users = await asyncio.gather(*tasks)
-        self.assertEqual(peak, 3)
-        self.assertEqual([user.access_hash for user in users], [100, 101, 102])
 
     async def test_existing_member_is_not_counted_as_new_addition(self):
         from telethon.tl.types import InputUser
@@ -842,14 +795,15 @@ class CampaignStoreTests(unittest.TestCase):
         task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
         self.assertEqual(task['excluded_lead_count'], 0)
 
-    def test_import_preserves_source_group_for_session_resolution(self):
+    def test_import_preserves_source_group_as_metadata_without_excluding_lead(self):
         cid, groups = self.task()
         self.store.import_leads('source.json', json.dumps({'source_group_link': 'https://t.me/source',
             'members': [{'id': 123, 'access_hash': 456}]}).encode(), cid=cid)
         self.assertEqual(self.store.export_leads(cid)[0]['source_group_link'], 'https://t.me/source')
         delivery = self.store.claim(cid, groups[0]['id'])
         self.store.reference_failed(delivery['id'], 'one.session', ['one.session'], 'Referência rejeitada')
-        self.assertEqual(len(self.store.export_leads(cid)), 1)
+        self.assertEqual(len(self.store.export_leads(cid)), 0)
+        self.assertEqual(self.store.snapshot()['campaigns'][0]['active_lead_count'], 0)
 
     def test_legacy_reference_exclusions_are_restored_on_recovery(self):
         cid, groups = self.task(dedup='group')
@@ -881,11 +835,12 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 1)
         following = self.store.claim(cid, group['id'], session_name=names[3])
         self.assertNotEqual(following['id'], ids[0])
-        self.assertEqual(len(self.store.export_leads(cid)), 4)
+        self.assertEqual(len(self.store.export_leads(cid)), 3)
         self.store.state(cid, 'paused')
         self.store.prepare_start(cid)
         with self.store.db() as conn:
-            self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (ids[0],)).fetchone()['status'], 'unresolved')
+            self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (ids[0],)).fetchone()['status'], 'failed')
+        self.assertEqual(len(self.store.export_leads(cid)), 3)
 
     def test_parallel_batch_tries_unresolved_reference_with_all_selected_accounts(self):
         from group_campaigns import parallel_group_additions, LeadReferenceInvalidError
@@ -906,9 +861,10 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(len(calls), len(names))
         self.assertEqual(len(set(calls)), len(names))
         task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
-        self.assertEqual(task['counts'], {'unresolved': 1})
+        self.assertEqual(task['counts'], {'failed': 1})
+        self.assertEqual(task['excluded_lead_count'], 1)
         self.assertEqual(task['groups'][0]['today'], 0)
-        self.assertEqual(len(self.store.export_leads(cid)), 1)
+        self.assertEqual(len(self.store.export_leads(cid)), 0)
 
     def test_unknown_replacement_respects_parallel_quota_and_keeps_original_lead(self):
         for scope in ('task', 'group'):
@@ -1048,10 +1004,25 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(first['id'], second['id'])
         self.assertTrue(self.store.reference_failed(second['id'], 'two.session', ['one.session', 'two.session'], 'hash rejeitado'))
         self.assertIsNone(self.store.claim(cid, groups[0]['id']))
-        self.assertEqual(len(self.store.export_leads(cid)), 1)
+        self.assertEqual(len(self.store.export_leads(cid)), 0)
         task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
-        self.assertEqual(task['counts'], {'unresolved': 1})
-        self.assertEqual(task['excluded_lead_count'], 0)
+        self.assertEqual(task['counts'], {'failed': 1})
+        self.assertEqual(task['excluded_lead_count'], 1)
+        self.assertEqual(task['active_lead_count'], 0)
+        self.assertEqual(len(self.store.export_leads(cid)), 0)
+
+    def test_reimporting_exhausted_lead_reactivates_it_for_corrected_reference(self):
+        cid, groups = self.task()
+        self.store.import_leads('bad.json', json.dumps([{'id': 123, 'access_hash': 456}]).encode(), cid=cid)
+        delivery = self.store.claim(cid, groups[0]['id'])
+        self.store.reference_failed(delivery['id'], 'one.session', ['one.session'], 'hash inválido')
+        self.assertEqual(self.store.export_leads(cid), [])
+        self.store.import_leads('fixed.json', json.dumps([{'id': 123, 'access_hash': 789}]).encode(), cid=cid)
+        exported = self.store.export_leads(cid)
+        self.assertEqual(exported[0]['access_hash'], 789)
+        self.assertEqual(self.store.snapshot()['campaigns'][0]['active_lead_count'], 1)
+        with self.store.db() as conn:
+            self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (delivery['id'],)).fetchone()['status'], 'retry')
 
     def test_parallel_reference_error_allows_another_session_to_add_same_lead(self):
         from group_campaigns import parallel_group_additions, LeadReferenceInvalidError

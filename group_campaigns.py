@@ -592,6 +592,15 @@ class CampaignStore:
                                    WHERE failure.delivery_id=deliveries.id) > 0
                               AND (SELECT count(*) FROM delivery_reference_failures failure
                                    WHERE failure.delivery_id=deliveries.id) < ?''', (cid, session_limit))
+            conn.execute('''UPDATE deliveries SET status='failed',error='Referência inválida após todas as sessões: contato removido da base ativa desta tarefa.'
+                            WHERE campaign_id=? AND status='unresolved'
+                              AND (SELECT count(*) FROM delivery_reference_failures failure
+                                   WHERE failure.delivery_id=deliveries.id) >= ?''', (cid, session_limit))
+            conn.execute("""INSERT OR IGNORE INTO campaign_lead_exclusions(campaign_id,lead_id,reason,created)
+                            SELECT campaign_id,lead_id,'LeadReferenceExhausted',?
+                            FROM deliveries WHERE campaign_id=? AND status='failed'
+                              AND error LIKE 'Referência inválida após % sessões:%'""",
+                         (time.time(), cid))
             if len(settings.get('sessions', [])) > 1 and not settings.get('parallel_sessions'):
                 settings['parallel_sessions'] = True
                 conn.execute('UPDATE campaigns SET settings=? WHERE id=?', (json.dumps(settings), cid))
@@ -990,6 +999,13 @@ class CampaignStore:
             if cid is not None:
                 if not selected:
                     raise ValueError('O arquivo não contém contatos válidos. A lista anterior foi mantida.')
+                placeholders = ','.join('?' * len(selected))
+                conn.execute(f"DELETE FROM campaign_lead_exclusions WHERE campaign_id=? AND reason='LeadReferenceExhausted' AND lead_id IN ({placeholders})",
+                             (cid, *selected))
+                conn.execute(f"UPDATE deliveries SET status='retry',error='Contato reimportado; referência será testada novamente.' WHERE campaign_id=? AND status='failed' AND lead_id IN ({placeholders}) AND error LIKE 'Referência inválida após % sessões:%'",
+                             (cid, *selected))
+                conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN (SELECT id FROM deliveries WHERE campaign_id=? AND lead_id IN ({placeholders}) AND status='retry')",
+                             (cid, *selected))
                 conn.execute("DELETE FROM delivery_reference_failures WHERE delivery_id IN (SELECT id FROM deliveries WHERE campaign_id=? AND status IN ('retry','unresolved'))", (cid,))
                 conn.execute("UPDATE deliveries SET status='retry' WHERE campaign_id=? AND status='unresolved'", (cid,))
                 if mode == 'replace':
@@ -1261,12 +1277,21 @@ class CampaignStore:
             attempted = {row['session_name'] for row in conn.execute('SELECT session_name FROM delivery_reference_failures WHERE delivery_id=?', (did,))}
             session_limit = max(1, len(set(names)))
             exhausted = set(names) <= attempted or len(attempted) >= session_limit
-            conn.execute('UPDATE deliveries SET status=?,error=? WHERE id=?',
-                         ('unresolved' if exhausted else 'retry', str(error)[:1000], did))
             delivery = conn.execute('SELECT campaign_id,lead_id FROM deliveries WHERE id=?', (did,)).fetchone()
             detail = ' '.join(str(error).split())[:180]
-            message = (f'referência não resolvida após {len(attempted)} de {session_limit} contas; contato preservado. Último motivo: {detail}'
-                       if exhausted else f'referência indisponível nesta sessão ({detail}); {len(attempted)}/{session_limit} contas tentadas. Outra sessão poderá tentar; contato preservado')
+            if exhausted:
+                reason = 'LeadReferenceExhausted'
+                conn.execute("UPDATE deliveries SET status='failed',error=? WHERE id=?",
+                             (f'Referência inválida após {len(attempted)} sessões: {detail}'[:1000], did))
+                inserted = conn.execute('INSERT OR IGNORE INTO campaign_lead_exclusions VALUES(?,?,?,?)',
+                                        (delivery['campaign_id'], delivery['lead_id'], reason, time.time())).rowcount
+                message = (f'referência recusada pelas {session_limit} sessões selecionadas; contato retirado da base ativa desta tarefa e mantido no histórico. Último motivo: {detail}')
+                if inserted:
+                    conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
+                                 (delivery['campaign_id'], f"Lead #{delivery['lead_id']} removido da base ativa e da exportação da tarefa após falha de referência em todas as sessões. O grupo de origem não foi acessado.", time.time()))
+            else:
+                conn.execute("UPDATE deliveries SET status='retry',error=? WHERE id=?", (str(error)[:1000], did))
+                message = (f'referência indisponível nesta sessão ({detail}); {len(attempted)}/{session_limit} sessões tentadas. Outra sessão poderá tentar; contato preservado')
             conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
                          (delivery['campaign_id'], f"Lead #{delivery['lead_id']} · sessão {name}: {message}.", time.time()))
         return exhausted
@@ -1317,7 +1342,7 @@ class CampaignStore:
                                        WHERE failure.delivery_id=delivery.id) <
                                       max(1, json_array_length(json_extract(campaign.settings, '$.sessions')))
                             )""")
-            conn.execute("""UPDATE deliveries SET status='unresolved'
+            conn.execute("""UPDATE deliveries SET status='failed',error='Referência inválida após todas as sessões: contato removido da base ativa desta tarefa.'
                             WHERE status='retry' AND id IN (
                                 SELECT failure.delivery_id FROM delivery_reference_failures failure
                                 JOIN deliveries delivery ON delivery.id=failure.delivery_id
@@ -1325,6 +1350,18 @@ class CampaignStore:
                                 GROUP BY failure.delivery_id
                                 HAVING count(*) >= max(1, json_array_length(json_extract(campaign.settings, '$.sessions')))
                             )""")
+            conn.execute("""UPDATE deliveries SET status='failed',error='Referência inválida após todas as sessões: contato removido da base ativa desta tarefa.'
+                            WHERE status='unresolved' AND id IN (
+                                SELECT failure.delivery_id FROM delivery_reference_failures failure
+                                JOIN deliveries delivery ON delivery.id=failure.delivery_id
+                                JOIN campaigns campaign ON campaign.id=delivery.campaign_id
+                                GROUP BY failure.delivery_id
+                                HAVING count(*) >= max(1, json_array_length(json_extract(campaign.settings, '$.sessions')))
+                            )""")
+            conn.execute("""INSERT OR IGNORE INTO campaign_lead_exclusions(campaign_id,lead_id,reason,created)
+                            SELECT DISTINCT campaign_id,lead_id,'LeadReferenceExhausted',?
+                            FROM deliveries WHERE status='failed'
+                              AND error LIKE 'Referência inválida após % sessões:%'""", (time.time(),))
             # Older releases paused running tasks on restart. This exact note
             # distinguishes those automatic pauses from an explicit user pause.
             conn.execute("UPDATE campaigns SET status='running',error='' WHERE status='paused' AND error='Servidor reiniciado. Clique em Iniciar para continuar.'")
@@ -1345,6 +1382,7 @@ class CampaignStore:
                 task['lead_source'] = dict(source) if source else None
                 task['lead_count'] = self._lead_count(conn, cid)
                 task['excluded_lead_count'] = conn.execute('SELECT count(DISTINCT COALESCE(l.canonical_id,l.id)) FROM campaign_lead_exclusions e JOIN leads l ON l.id=e.lead_id WHERE e.campaign_id=?', (cid,)).fetchone()[0]
+                task['active_lead_count'] = max(0, task['lead_count'] - task['excluded_lead_count'])
                 task['groups'] = self.groups(cid)
                 task['session_waits'] = session_wait_details(os.path.dirname(self.path), task['settings'].get('sessions', []))
                 cleared = conn.execute('SELECT through_id FROM log_clears WHERE campaign_id=?', (cid,)).fetchone()
@@ -1448,10 +1486,6 @@ class TelegramCampaignGateway:
         self.client_locks = {}
         self.invite_links = {}
         self.invite_locks = {}
-        self.source_users = {}
-        self.source_locks = {}
-        self.source_scan_state = {}
-        self.source_scan_slots = asyncio.Semaphore(3)
 
     async def client(self, name):
         async with self.client_locks.setdefault(name, asyncio.Lock()):
@@ -1705,60 +1739,6 @@ class TelegramCampaignGateway:
         before_send()
         await client(DeleteChannelRequest(peer))
 
-    async def source_user(self, client, name, source, uid):
-        from telethon.tl.functions.channels import GetParticipantsRequest
-        from telethon.tl.types import ChannelParticipantsSearch
-        key = (name, source)
-        audit = getattr(self, 'audit', lambda message: None)
-        async with self.source_locks.setdefault(key, asyncio.Lock()):
-            users = self.source_users.setdefault(key, {})
-            if uid in users:
-                return users[uid]
-            state = self.source_scan_state.setdefault(key, {'offset': 0, 'complete': False, 'retry_at': 0})
-            if state['complete']:
-                return None
-            remaining = state['retry_at'] - time.time()
-            if remaining > 0:
-                raise SourceLookupPendingError('Consulta ao grupo de origem em espera temporária; o contato foi preservado.', max(1, int(remaining)))
-            if self.source_scan_slots.locked():
-                raise SourceLookupPendingError('Outras sessões estão consultando o grupo de origem; aguardando vaga de consulta.', 2)
-            async with self.source_scan_slots:
-                audit(f'Sessão {name}: retomando consulta paginada do grupo de origem a partir de {state["offset"]} participantes; limite de 3 consultas de origem simultâneas, sem limitar os convites já resolvidos.')
-                try:
-                    async def scan():
-                        if 'peer' not in state:
-                            state['peer'] = await self.resolve(client, source)
-                        for _ in range(3):
-                            page = await client(GetParticipantsRequest(state['peer'], ChannelParticipantsSearch(''), state['offset'], 200, 0))
-                            batch = list(page.users)
-                            from telethon import utils
-                            for entity in batch:
-                                try:
-                                    users[entity.id] = entity if getattr(entity, 'deleted', False) else utils.get_input_user(entity)
-                                except (TypeError, ValueError):
-                                    continue
-                            # Telethon also persists references in its own entity
-                            # cache; bound this in-memory page cache per account.
-                            while len(users) > 2000:
-                                users.pop(next(iter(users)))
-                            state['offset'] += len(batch)
-                            total = getattr(page, 'count', None)
-                            state['complete'] = not batch or (isinstance(total, int) and state['offset'] >= total) or (not isinstance(total, int) and len(batch) < 200)
-                            audit(f'Sessão {name}: grupo de origem, {state["offset"]} participantes consultados; progresso preservado.')
-                            if uid in users or state['complete']:
-                                return users.get(uid)
-                        raise SourceLookupPendingError('Consulta parcial do grupo de origem salva; continuará da próxima página.', 1)
-                    return await asyncio.wait_for(scan(), timeout=45)
-                except SourceLookupPendingError:
-                    raise
-                except Exception as error:
-                    if session_restriction(error) or frozen_account(error):
-                        raise
-                    delay = 60 if transient_request(error) else 300
-                    state['retry_at'] = time.time() + delay
-                    audit(f'Sessão {name}: consulta ao grupo de origem interrompida ({type(error).__name__}); {state["offset"]} participantes preservados. Nova tentativa após {delay}s, sem descartar o contato nem considerar a lista vazia.')
-                    raise SourceLookupPendingError(f'Grupo de origem temporariamente indisponível ({type(error).__name__}); progresso salvo para retomada.', delay) from error
-
     async def resolve_lead(self, client, name, payload, refresh=False):
         from telethon import utils
         from telethon.tl.types import InputUser, PeerUser
@@ -1800,11 +1780,6 @@ class TelegramCampaignGateway:
                         return checked(await asyncio.wait_for(client.get_input_entity(reference), timeout=30))
                 except (ValueError, TypeError):
                     pass
-            source = payload.get('source_group_link')
-            if source and expected:
-                entity = await self.source_user(client, name, source, expected)
-                if entity is not None:
-                    return checked(entity)
             if not refresh and expected and payload.get('access_hash'):
                 # Ask Telegram to validate the exported reference before inviting.
                 audit(f'Sessão {name}: validando o ID exportado nesta conta antes do convite.')
@@ -1813,8 +1788,8 @@ class TelegramCampaignGateway:
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
-            raise LeadReferenceInvalidError('Não foi possível obter um ID/access_hash válido nesta sessão. O arquivo pode ter sido extraído por outra conta; informe um username válido ou o grupo de origem.') from error
-        raise LeadReferenceInvalidError('Lead sem referência válida para esta sessão. É necessário um username válido ou acesso ao grupo de origem; o hash exportado não será reenviado após rejeição.')
+            raise LeadReferenceInvalidError('Não foi possível obter um ID/access_hash válido nesta sessão. O arquivo pode ter sido extraído por outra conta; informe um username válido ou um hash válido para esta conta.') from error
+        raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta. O grupo de origem não será acessado.')
 
     async def invite(self, group, name, payload, reserve_identity):
         from telethon.tl.functions.channels import InviteToChannelRequest, GetParticipantRequest
