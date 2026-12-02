@@ -1743,6 +1743,8 @@ class TelegramCampaignGateway:
         from telethon import utils
         from telethon.tl.types import InputUser, PeerUser
         from telethon.tl.functions.contacts import ResolveUsernameRequest
+        from telethon.tl.functions.channels import GetParticipantsRequest, JoinChannelRequest
+        from telethon.tl.types import ChannelParticipantsSearch
         from telethon.errors import UserIdInvalidError, InputUserDeactivatedError
         audit = getattr(self, 'audit', lambda message: None)
         expected = int(payload['id']) if str(payload.get('id') or '').isdigit() else None
@@ -1783,13 +1785,31 @@ class TelegramCampaignGateway:
             if not refresh and expected and payload.get('access_hash'):
                 # Ask Telegram to validate the exported reference before inviting.
                 audit(f'Sessão {name}: validando o ID exportado nesta conta antes do convite.')
-                entity = await asyncio.wait_for(client.get_entity(InputUser(expected, int(payload['access_hash']))), timeout=30)
-                return checked(entity)
+                try:
+                    entity = await asyncio.wait_for(client.get_entity(InputUser(expected, int(payload['access_hash']))), timeout=30)
+                    return checked(entity)
+                except (ValueError, TypeError, UserIdInvalidError):
+                    audit(f'Sessão {name}: o hash exportado não foi aceito; consultando o grupo de origem para atualizar a referência.')
+            source = payload.get('source_group_link')
+            if source and expected:
+                source_peer = await asyncio.wait_for(self.resolve(client, source), timeout=45)
+                for offset in range(0, 10000, 200):
+                    page = await asyncio.wait_for(client(GetParticipantsRequest(
+                        source_peer, ChannelParticipantsSearch(''), offset, 200, 0)), timeout=45)
+                    for entity in getattr(page, 'users', ()):
+                        if getattr(entity, 'id', None) == expected:
+                            user = checked(entity)
+                            audit(f'Sessão {name}: referência do contato atualizada a partir do grupo de origem.')
+                            return user
+                    users = getattr(page, 'users', ())
+                    if len(users) < 200 or (isinstance(getattr(page, 'count', None), int) and offset + len(users) >= page.count):
+                        break
+                raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes do grupo de origem acessível por esta sessão.')
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
             raise LeadReferenceInvalidError('Não foi possível obter um ID/access_hash válido nesta sessão. O arquivo pode ter sido extraído por outra conta; informe um username válido ou um hash válido para esta conta.') from error
-        raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta. O grupo de origem não será acessado.')
+        raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta.')
 
     async def invite(self, group, name, payload, reserve_identity):
         from telethon.tl.functions.channels import InviteToChannelRequest, GetParticipantRequest

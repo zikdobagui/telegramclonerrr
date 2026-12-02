@@ -151,20 +151,22 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             await gateway.invite({}, 'one', {'id': 123, 'access_hash': 456}, lambda uid: True)
         self.assertEqual(client.await_count, 1)
 
-    async def test_lead_resolution_never_joins_or_scans_source_group(self):
-        from telethon.tl.types import InputUser
-        from group_campaigns import LeadReferenceInvalidError
+    async def test_lead_resolution_joins_source_group_to_refresh_exported_hash(self):
+        from telethon.tl.types import InputUser, User
         gateway = TelegramCampaignGateway({}, {}, ())
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
         client.get_entity.side_effect = ValueError('hash rejected')
-        with self.assertRaises(LeadReferenceInvalidError):
-            await gateway.resolve_lead(client, 'one', {
-                'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/+privateinvite'
-            })
+        gateway.resolve = AsyncMock(return_value='source-peer')
+        client.return_value = SimpleNamespace(users=[User(id=123, access_hash=789)], count=1)
+        user = await gateway.resolve_lead(client, 'one', {
+            'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
+        })
+        self.assertEqual((user.user_id, user.access_hash), (123, 789))
         client.get_input_entity.assert_awaited_once()
         client.get_entity.assert_awaited_once_with(InputUser(123, 456))
-        self.assertEqual(client.await_count, 0)
+        gateway.resolve.assert_awaited_once_with(client, 'https://t.me/source')
+        self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
 
     async def test_confirmation_uses_healthy_session_when_owner_is_frozen(self):
         from telethon.errors import FrozenMethodInvalidError
