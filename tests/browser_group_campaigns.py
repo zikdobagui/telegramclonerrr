@@ -165,9 +165,17 @@ def run():
                     page.screenshot(path=str(output / 'workspace-tasks-mobile.png'), full_page=True)
                 # New server events must appear without refreshing the task.
                 log_store = CampaignStore(directory)
+                old_summary = 'Grupo 4: executor ativo · 0 tentativa(s) em andamento · 5 espera Telegram.'
+                log_store.event(1, old_summary)
                 log_store.event(1, 'Evento SSE de teste: convite em andamento')
                 page.locator('.gc-history').evaluate('(node) => node.open = true')
                 page.get_by_text('Evento SSE de teste: convite em andamento', exact=True).wait_for()
+                assert page.get_by_text(old_summary, exact=True).count() == 0
+                page.reload()
+                page.locator('.gc-task-disclosure > summary').click()
+                page.locator('.gc-history').evaluate('(node) => node.open = true')
+                page.get_by_text('Evento SSE de teste: convite em andamento', exact=True).wait_for()
+                assert page.get_by_text(old_summary, exact=True).count() == 0
                 page.locator('[data-log-search="1"]').fill('Evento SSE')
                 assert page.locator('.gc-log').count() == 1
                 page.locator('[data-log-search="1"]').fill('')

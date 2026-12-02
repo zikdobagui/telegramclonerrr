@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
@@ -515,17 +516,6 @@ class CampaignStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.clear_events(99999)
 
-    def test_recent_prefix_throttles_changing_executor_summaries(self):
-        cid, _ = self.task()
-        prefix = 'Grupo 1: executor ativo'
-        self.store.event_recent_prefix(cid, prefix, prefix + ' · 10 selecionando lead', seconds=60)
-        self.store.event_recent_prefix(cid, prefix, prefix + ' · 20 selecionando lead', seconds=60)
-
-        events = [event for event in self.store.snapshot()['campaigns'][0]['events']
-                  if event['message'].startswith(prefix)]
-        self.assertEqual(len(events), 1)
-        self.assertIn('10 selecionando lead', events[0]['message'])
-
     def test_resume_recovers_invite_error_without_resetting_leads_or_quota(self):
         cid, groups = self.task()
         self.leads(2)
@@ -972,26 +962,62 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertIn('1 com referência pendente', reason)
         self.assertNotIn('1 recusados', reason)
 
-    def test_parallel_empty_claim_records_one_group_wait_reason(self):
+    def test_parallel_exhausted_group_with_blocked_sessions_does_not_repeat_wait_log(self):
         from group_campaigns import parallel_group_additions
-        cid, groups = self.task()
-        self.leads(1)
-        delivery = self.store.claim(cid, groups[0]['id'])
-        self.store.finish(delivery['id'], 'failed', 'recusado')
+        names = [f'account-{n}.session' for n in range(33)]
+        cid = self.store.create({'name': 'Grupo 4 sem contatos disponíveis', 'count': 4,
+                                 'dedup': 'group', 'parallel_sessions': True}, names)
+        group = self.store.groups(cid)[3]
+        self.store.group_update(group['id'], status='ready')
+        self.leads(3820)
+        counts = {'added': 2385, 'unknown': 653, 'unresolved': 12, 'failed': 767, 'skipped': 3}
+        history = [status for status, count in counts.items() for _ in range(count)]
+        with self.store.db() as conn:
+            leads = conn.execute('SELECT lead_id FROM campaign_leads WHERE campaign_id=? ORDER BY lead_id', (cid,))
+            conn.executemany('INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status) VALUES(?,?,4,?,4,?,?)',
+                             [(cid, group['id'], lead['lead_id'], 'previous-cycle', status)
+                              for lead, status in zip(leads, history)])
+        until = (datetime.now() + timedelta(hours=1)).isoformat()
+        Path(self.temp.name, 'session_floods.json').write_text(
+            json.dumps({name: until for name in names[-5:]}), encoding='utf-8')
+        settings = self.store.get(cid)['settings']
+        gateway = SimpleNamespace(invite=AsyncMock())
+        real_wait = asyncio.wait
 
-        class Gateway:
-            async def invite(self, *args):
-                raise AssertionError('não deveria tentar enviar')
+        async def short_monitor(tasks, timeout):
+            return await real_wait(tasks, timeout=0.05)
 
-        asyncio.run(parallel_group_additions(
-            self.store, cid, groups[0], Gateway(),
-            self.store.get(cid)['settings']['sessions'],
-            self.store.get(cid)['settings']))
-        events = self.store.snapshot()['campaigns'][0]['events']
+        async def round_with_waiting_sessions():
+            self.store.state(cid, 'running')
+            with patch.object(self.store, 'claim', wraps=self.store.claim) as claim:
+                async def pause_after_checks():
+                    while claim.call_count < 28:
+                        await asyncio.sleep(0.01)
+                    self.store.state(cid, 'paused')
+
+                attempts, _ = await asyncio.wait_for(asyncio.gather(
+                    parallel_group_additions(self.store, cid, group, gateway, names, settings),
+                    pause_after_checks()), timeout=10)
+                self.assertEqual(attempts, 0)
+                self.assertEqual(claim.call_count, 28)
+
+        with patch('group_campaigns.asyncio.wait', new=short_monitor):
+            asyncio.run(round_with_waiting_sessions())
+            with self.store.db() as conn:
+                conn.execute('UPDATE events SET created=created-600 WHERE campaign_id=?', (cid,))
+            asyncio.run(round_with_waiting_sessions())
+
+        task = self.store.snapshot()['campaigns'][0]
+        events = task['events']
         waits = [event for event in events if 'aguardando porque' in event['message']]
+        gateway.invite.assert_not_awaited()
+        self.assertEqual(len(task['session_waits']), 5)
+        self.assertEqual(task['counts'], counts)
         self.assertEqual(len(waits), 1)
-        self.assertNotIn('sessão one.session', waits[0]['message'])
-        self.assertNotIn('sessão two.session', waits[0]['message'])
+        self.assertIn('3820 contatos únicos', waits[0]['message'])
+        self.assertIn('653 aguardando confirmação', waits[0]['message'])
+        self.assertFalse(any('executor ativo' in event['message'] or 'rodada' in event['message']
+                             or 'execução simultânea iniciada' in event['message'] for event in events))
 
     def test_reference_failure_is_retried_only_by_a_different_session(self):
         cid, groups = self.task()
@@ -1313,27 +1339,25 @@ class CampaignStoreTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (delivery['id'],)).fetchone()['status'], 'retry')
         self.assertEqual(store.groups(cid)[0]['today'], 0)
 
-    def test_parallel_monitor_reports_progress_while_gateway_is_waiting(self):
+    def test_parallel_snapshot_reports_inflight_attempt_without_monitor_log(self):
         from group_campaigns import parallel_group_additions
         cid, groups = self.task()
         self.leads(1)
         settings = self.store.get(cid)['settings']
-        real_wait = asyncio.wait
+        active_snapshots = []
 
         class Gateway:
-            async def invite(self, *args):
-                await asyncio.sleep(0.06)
+            async def invite(gateway, group, name, *args):
+                task = self.store.snapshot()['campaigns'][0]
+                active_snapshots.append(task['active_sessions'])
                 return True
 
-        async def short_monitor(tasks, timeout):
-            return await real_wait(tasks, timeout=0.01)
-
-        with patch('group_campaigns.asyncio.wait', new=short_monitor):
-            asyncio.run(parallel_group_additions(self.store, cid, groups[0], Gateway(), settings['sessions'], settings))
+        name = settings['sessions'][0]
+        asyncio.run(parallel_group_additions(self.store, cid, groups[0], Gateway(), [name], settings))
         task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
-        monitor_events = [event for event in task['events'] if 'executor ativo' in event['message']]
-        self.assertEqual(len(monitor_events), 1)
-        self.assertIn('em andamento', monitor_events[0]['message'])
+        self.assertEqual(active_snapshots, [[name]])
+        self.assertEqual(task['active_sessions'], [])
+        self.assertFalse(any('executor ativo' in event['message'] for event in task['events']))
         self.assertEqual(task['groups'][0]['today_added'], 1)
 
     def test_idle_parallel_session_reuses_slot_freed_by_slow_failure(self):

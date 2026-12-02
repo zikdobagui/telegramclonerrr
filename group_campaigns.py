@@ -536,18 +536,18 @@ class CampaignStore:
             if not exists:
                 conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
 
-    def event_recent_prefix(self, cid, prefix, message, seconds=300):
-        """Throttle a changing status message by its stable prefix."""
-        prefix = prefix[:500]
+    def group_wait_event(self, cid, slot, reason):
+        """Record a group's wait diagnosis when the reason changes."""
+        prefix = f'Grupo {slot}: aguardando porque '
+        message = (prefix + reason + '.')[:1000]
         with self.db() as conn:
-            exists = conn.execute(
-                'SELECT 1 FROM events WHERE campaign_id=? '
-                'AND substr(message,1,length(?))=? AND created>=? LIMIT 1',
-                (cid, prefix, prefix, time.time() - seconds)
-            ).fetchone()
-            if not exists:
-                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
-                             (cid, message[:1000], time.time()))
+            conn.execute('''
+                INSERT INTO events(campaign_id,message,created)
+                SELECT ?,?,? WHERE ? IS NOT (
+                    SELECT message FROM events WHERE campaign_id=? AND message GLOB ?
+                    ORDER BY id DESC LIMIT 1
+                )
+            ''', (cid, message, time.time(), message, cid, prefix + '*'))
 
     def get(self, cid):
         with self.db() as conn:
@@ -1127,9 +1127,14 @@ class CampaignStore:
                     if history[key]) or 'nenhum histórico registrado'
                 noun = 'contato único' if imported == 1 else 'contatos únicos'
                 removed = f'; {excluded} retirados da base ativa' if excluded else ''
+                availability = 'não há contatos disponíveis para nova tentativa'
+                if history['retry']:
+                    availability += ' nesta sessão'
+                history_scope = 'deste grupo' if scope else 'desta tarefa'
+                confirmation = '. Resultados sem confirmação não são reenviados automaticamente' if history['unknown'] else ''
                 reason = 'nenhum contato foi importado para esta tarefa' if not imported else (
-                    f'nenhum contato disponível nesta sessão agora; base da tarefa: '
-                    f'{imported} {noun}{removed}; histórico único deste destino: {summary}')
+                    f'{availability}; base da tarefa: {imported} {noun}{removed}; '
+                    f'histórico {history_scope}: {summary}{confirmation}')
                 return result(None, reason)
             did = conn.execute("INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status,session_name) VALUES(?,?,?,?,?,?,'sending',?)", (cid, gid, group['slot'], lead['id'], scope, day, session_name)).lastrowid
             return result({'id': did, 'lead_id': lead['id'], 'payload': json.loads(lead['payload'])})
@@ -1930,7 +1935,6 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
     gid = group['id']
     attempts = 0
     owned_deliveries = {}
-    states = {name: 'preparando' for name in names}
     claim_gate = asyncio.Lock()
     if not hasattr(gateway, 'session_failures'):
         gateway.session_failures = {}
@@ -1979,42 +1983,35 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
         nonlocal attempts
         while active():
             if name in frozen_sessions(data_dir):
-                states[name] = 'conta congelada · revisão manual'
                 store.event_recent(cid, f'Sessão {name}: conta congelada pelo Telegram; suspensa até revisão no aplicativo oficial. Não há retomada automática em 24h.', seconds=300)
                 return
             if name in rejected:
                 return
             if time.time() < retry_at.get(name, 0):
-                states[name] = 'pausa temporária'
                 store.event_recent(cid, f"Grupo {group['slot']}: sessão {name} em pausa temporária por mais {max(1, int(retry_at[name] - time.time()))}s. A retomada é automática.", seconds=60)
             while active() and time.time() < retry_at.get(name, 0):
                 await asyncio.sleep(1)
             if not active():
                 return
             if session_wait_until(data_dir, name):
-                states[name] = 'espera Telegram'
                 while active() and session_wait_until(data_dir, name):
                     await asyncio.sleep(1)
                 if not active():
                     return
-            states[name] = 'selecionando lead no banco'
             async with claim_gate:
                 delivery, reason = await asyncio.to_thread(store.claim, cid, gid, diagnose=True, session_name=name)
             if not delivery:
                 if in_flight():
-                    states[name] = 'aguardando vaga'
                     # No global batch barrier: any idle account can take the
                     # next slot without waiting for a slow account to finish.
                     await asyncio.sleep(0.2)
                     continue
-                states[name] = 'sem contato disponível'
-                store.event_recent(cid, f"Grupo {group['slot']}: aguardando porque {reason}.", seconds=300)
+                store.group_wait_event(cid, group['slot'], reason)
                 return
             if store.get(cid)['status'] != 'running':
                 store.finish(delivery['id'], 'retry', 'Pausa solicitada antes do envio do convite.')
                 return
             owned_deliveries[delivery['id']] = name
-            states[name] = f"processando lead #{delivery['lead_id']}"
             attempts += 1
             prefix = f"Grupo {group['slot']}: sessão {name} · lead #{delivery['lead_id']}"
             store.event(cid, f'{prefix}: iniciando adição simultânea.')
@@ -2058,7 +2055,6 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     store.finish(delivery['id'], 'retry', f'{type(error).__name__}: {error}')
                     store.event(cid, f"{prefix}: sessão em espera até {until.strftime('%d/%m/%Y %H:%M:%S')} ({type(error).__name__}). Voltará a ser testada automaticamente após a espera; as outras sessões continuam no mesmo grupo.")
                     owned_deliveries.pop(delivery['id'], None)
-                    states[name] = 'espera Telegram'
                     while active() and session_wait_until(data_dir, name):
                         await asyncio.sleep(1)
                     continue
@@ -2082,14 +2078,12 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 owned_deliveries.pop(delivery['id'], None)
             if not active():
                 return
-            states[name] = 'intervalo individual'
             delay = random.randint(settings.get('delay_min', 60), settings.get('delay_max', 60))
             store.event(cid, f'{prefix}: intervalo individual de {delay}s antes da próxima tentativa desta sessão.')
             end = time.monotonic() + delay
             while active() and time.monotonic() < end:
                 await asyncio.sleep(min(1, max(0, end - time.monotonic())))
 
-    store.event_recent(cid, f"Grupo {group['slot']}: execução simultânea iniciada com {len(names)} rotina(s) de sessão. As contas em pausa ou flood aguardam o próprio prazo. A meta é compartilhada e cada sessão respeita seu próprio intervalo.", seconds=30)
     async def run_account(name):
         try:
             await account(name)
@@ -2101,25 +2095,10 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     for did in stranded:
                         conn.execute("UPDATE deliveries SET status='unknown',error='Executor interrompido após reservar o lead; resultado será reconciliado.' WHERE id=? AND status='sending'", (did,))
                         owned_deliveries.pop(did, None)
-            states[name] = 'encerrada nesta rodada'
 
     # Always drain in-flight requests before changing group or closing clients.
     batch = asyncio.gather(*(run_account(name) for name in names), return_exceptions=True)
-    last_summary = None
     try:
-        while not batch.done():
-            done, _ = await asyncio.wait([batch], timeout=10)
-            if not done:
-                counts = {}
-                for state in states.values():
-                    label = 'processando lead' if state.startswith('processando lead') else state
-                    counts[label] = counts.get(label, 0) + 1
-                summary = '; '.join(f'{count} {label}' for label, count in sorted(counts.items()))
-                current_summary = (len(owned_deliveries), summary)
-                if current_summary != last_summary:
-                    event_prefix = f"Grupo {group['slot']}: executor ativo"
-                    store.event_recent_prefix(cid, event_prefix, f"{event_prefix} · {len(owned_deliveries)} tentativa(s) em andamento · {summary}. As sessões em espera retomam após o prazo do Telegram; cada tentativa em andamento tem limite de 120s.", seconds=60)
-                    last_summary = current_summary
         results = await batch
     finally:
         if not batch.done():
@@ -2129,8 +2108,6 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
         if isinstance(result, BaseException):
             store.event(cid, f"Grupo {group['slot']}: executor da sessão {name} interrompido ({type(result).__name__}). Confira os resultados pendentes antes de reenviar.")
 
-    if not attempts:
-        store.event_recent(cid, f"Grupo {group['slot']}: rodada encerrada sem novos envios. Confira os motivos de espera por sessão e as vagas reservadas; o executor voltará a verificar automaticamente.", seconds=60)
     return attempts
 
 
@@ -2278,7 +2255,7 @@ async def campaign_loop(store, cid, gateway):
                             break
                         delivery, waiting_reason = store.claim(cid, gid, diagnose=True)
                         if not delivery:
-                            store.event_recent(cid, f"Grupo {group['slot']}: aguardando porque {waiting_reason}.")
+                            store.group_wait_event(cid, group['slot'], waiting_reason)
                             continue
                         store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} reservado; iniciando tentativa.")
                         try:

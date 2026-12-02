@@ -109,12 +109,10 @@ def run():
                     names.scroll_into_view_if_needed()
                     page.wait_for_timeout(800)
                     names.evaluate('(node) => {node.scrollTop = 0;}')
-                    box = names.bounding_box()
-                    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+                    names.hover()
                     before_scroll = page.evaluate('scrollY')
                     page.mouse.wheel(0, 180)
-                    page.wait_for_timeout(250)
-                    assert names.evaluate('(node) => node.scrollTop') > 0
+                    page.wait_for_function('document.getElementById("campaign-names").scrollTop > 0')
                     assert abs(page.evaluate('scrollY') - before_scroll) < 3
                     names.fill('')
                 page.screenshot(path=str(artifacts / f'workspace-{width}.png'), full_page=True)

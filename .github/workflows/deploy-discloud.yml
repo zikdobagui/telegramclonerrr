@@ -31,6 +31,9 @@ jobs:
           python -m pip install -r requirements.txt
           python tests/verify_whatsapp_without_libmagic.py
 
+      - name: Executar testes antes de publicar
+        run: python -m unittest discover -s tests -p 'test_*.py'
+
       - name: Criar pacote somente com arquivos versionados
         run: git archive --format=zip --output=deploy.zip HEAD
 

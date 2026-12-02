@@ -18,11 +18,14 @@
     const liveEvents = new Map();
     const logFilters = new Map();
     const logCutoffs = new Map();
+    const oldExecutorSummary = /^Grupo \d+: (?:executor ativo ·|execução simultânea iniciada com|rodada encerrada sem novos envios\.)/;
     function rememberEvents(id, events, clearedThrough = 0) {
         const cutoff = Math.max(logCutoffs.get(id) || 0, clearedThrough, ...events.map(event => event.logs_cleared_through || 0));
         logCutoffs.set(id, cutoff);
         const merged = new Map((liveEvents.get(id) || []).map(event => [event.id, event]));
-        for (const event of events) merged.set(event.id, event);
+        for (const event of events) {
+            if (!oldExecutorSummary.test(event.message)) merged.set(event.id, event);
+        }
         liveEvents.set(id, [...merged.values()].filter(event => event.id > cutoff).sort((a, b) => b.id - a.id).slice(0, 500));
     }
     function updateLogs(id) {
