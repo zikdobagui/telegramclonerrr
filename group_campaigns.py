@@ -845,6 +845,39 @@ class CampaignStore:
         else:
             self.event(cid, 'Grupo substituído; histórico de leads e cota diária preservados.' if payload.get('replace') else 'Limite diário atualizado.')
 
+    def _import_json_rows(self, data):
+        if not isinstance(data, dict):
+            return data
+        if 'members' in data or 'leads' in data:
+            return data.get('members', data.get('leads'))
+        files = data.get('files')
+        if not isinstance(files, list) or not files:
+            raise ValueError('O JSON deve conter membros, leads ou um índice de extração válido')
+        directory = os.path.realpath(os.path.dirname(self.path))
+        rows = []
+        total_bytes = 0
+        for item in files:
+            name = item.get('filename') if isinstance(item, dict) else None
+            if (not isinstance(name, str) or '/' in name or '\\' in name
+                    or not name.startswith(('members_export_grupo_', 'members_export_lote_'))
+                    or not name.endswith('.json')):
+                raise ValueError('O índice contém um nome de arquivo inválido')
+            path = os.path.realpath(os.path.join(directory, name))
+            if os.path.dirname(path) != directory or not os.path.isfile(path):
+                raise ValueError(f'Arquivo do índice indisponível neste login: {name}. Importe os arquivos de membros no login de origem.')
+            total_bytes += os.path.getsize(path)
+            if total_bytes > 250 * 1024 * 1024:
+                raise ValueError('Os arquivos do índice excedem 250 MB')
+            with open(path, encoding='utf-8-sig') as source:
+                part = json.load(source)
+            members = part.get('members') if isinstance(part, dict) else part
+            if not isinstance(members, list):
+                raise ValueError(f'Arquivo sem lista de membros: {name}')
+            source_link = part.get('source_group_link') if isinstance(part, dict) else None
+            rows.extend({**row, 'source_group_link': row.get('source_group_link') or source_link}
+                        if isinstance(row, dict) and source_link else row for row in members)
+        return rows
+
     def import_leads(self, filename, raw, cid=None, mode='replace', conn=None):
         if mode not in ('append', 'replace'):
             raise ValueError('Escolha adicionar ou substituir os leads')
@@ -853,7 +886,7 @@ class CampaignStore:
         text = raw.decode('utf-8-sig')
         if filename.lower().endswith('.json'):
             data = json.loads(text)
-            rows = data.get('members', data.get('leads', [])) if isinstance(data, dict) else data
+            rows = self._import_json_rows(data)
             if not isinstance(rows, list):
                 raise ValueError('O JSON deve conter uma lista de membros ou leads')
         elif filename.lower().endswith('.csv'):
@@ -863,7 +896,7 @@ class CampaignStore:
         else:
             raise ValueError('Use JSON, CSV ou TXT (um @username por linha)')
         source_link = data.get('source_group_link') if filename.lower().endswith('.json') and isinstance(data, dict) else None
-        stats = {'added': 0, 'duplicates': 0, 'invalid': 0}
+        stats = {'added': 0, 'duplicates': 0, 'invalid': 0, 'read': len(rows)}
         selected = set()
         with (self.db() if conn is None else nullcontext(conn)) as conn:
             if not conn.in_transaction:
@@ -930,6 +963,10 @@ class CampaignStore:
                 conn.executemany('INSERT OR IGNORE INTO campaign_leads VALUES(?,?)', [(cid, lead_id) for lead_id in selected])
                 conn.execute('INSERT OR REPLACE INTO campaign_sources VALUES(?,?,?)', (cid, os.path.basename(filename.replace('\\', '/'))[:255], time.time()))
                 stats['task_total'] = self._lead_count(conn, cid)
+                message = (f"Importação {os.path.basename(filename)}: {stats['read']} registros lidos; "
+                           f"{stats['added']} leads incluídos; {stats['duplicates']} repetidos; "
+                           f"{stats['invalid']} inválidos. Total na tarefa: {stats['task_total']} leads únicos.")
+                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
         return stats
 
     @staticmethod
@@ -1128,14 +1165,10 @@ async def grant_full_group_admin(client, peer, user, rank=''):
     from telethon.tl.functions.channels import EditAdminRequest
     from telethon.tl.types import ChatAdminRights
 
-    rights = ChatAdminRights(
-        change_info=True, post_messages=True, edit_messages=True,
-        delete_messages=True, ban_users=True, invite_users=True,
-        pin_messages=True, add_admins=True, anonymous=True, manage_call=True,
-        other=True, manage_topics=True, post_stories=True, edit_stories=True,
-        delete_stories=True, manage_direct_messages=True, manage_ranks=True,
-        manage_linked_peers=True, manage_welcome_messages=True,
-    )
+    rights = ChatAdminRights()
+    for field in (*GROUP_ADMIN_RIGHTS, 'post_messages', 'edit_messages'):
+        if hasattr(rights, field):
+            setattr(rights, field, True)
     await client(EditAdminRequest(channel=peer, user_id=user, admin_rights=rights, rank=rank))
 
 
@@ -1149,8 +1182,10 @@ GROUP_ADMIN_RIGHTS = (
 
 
 def has_full_group_admin_rights(participant):
+    from telethon.tl.types import ChatAdminRights
     rights = getattr(participant, 'admin_rights', None)
-    return rights is not None and all(getattr(rights, field, False) for field in GROUP_ADMIN_RIGHTS)
+    supported = ChatAdminRights()
+    return rights is not None and all(getattr(rights, field, False) for field in GROUP_ADMIN_RIGHTS if hasattr(supported, field))
 
 
 def creator_session_available(info):
@@ -2002,6 +2037,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
 
     # Always drain in-flight requests before changing group or closing clients.
     batch = asyncio.gather(*(run_account(name) for name in names), return_exceptions=True)
+    last_summary = None
     try:
         while not batch.done():
             done, _ = await asyncio.wait([batch], timeout=10)
@@ -2011,7 +2047,10 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     label = 'processando lead' if state.startswith('processando lead') else state
                     counts[label] = counts.get(label, 0) + 1
                 summary = '; '.join(f'{count} {label}' for label, count in sorted(counts.items()))
-                store.event_recent(cid, f"Grupo {group['slot']}: executor ativo · {len(owned_deliveries)} tentativa(s) em andamento · {summary}. Cada tentativa tem limite de 120s; nenhuma confirmação incerta é reenviada automaticamente.", seconds=30)
+                current_summary = (len(owned_deliveries), summary)
+                if current_summary != last_summary:
+                    store.event_recent(cid, f"Grupo {group['slot']}: executor ativo · {len(owned_deliveries)} tentativa(s) em andamento · {summary}. As sessões em espera retomam após o prazo do Telegram; cada tentativa em andamento tem limite de 120s.", seconds=300)
+                    last_summary = current_summary
         results = await batch
     finally:
         if not batch.done():

@@ -1474,6 +1474,7 @@ def get_sessions():
     
     # Adiciona informações de flood
     for session_info in sessions:
+        session_info.pop('flood_info', None)
         if session_info.get('status') == 'flood':
             flood_info = local_session_manager.get_flood_info(session_info.get('session_name', ''))
             if flood_info.get('in_flood') or flood_info.get('expired'):

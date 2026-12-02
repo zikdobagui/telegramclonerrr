@@ -815,7 +815,10 @@ async function loadSessions() {
         const verificationValue = session.last_checked || session.last_validated || session.last_validation || session.updated_at || session.last_used;
         const detailLine = verificationValue
             ? `Ultima verificacao: ${escapeHtml(verificationValue)}`
-            : 'A conta esta livre para uso';
+            : status === 'flood' ? escapeHtml(getFloodAdvice(session.flood_info || {}).detail)
+            : status === 'active' ? 'Disponível para uso'
+            : status === 'in-use' ? 'Aguarde a operação terminar'
+            : 'Conta indisponível para uso';
         const statusClass = status === 'active' ? 'connected' : status === 'flood' ? 'flood' : status === 'inactive' ? 'inactive' : status === 'in-use' ? 'busy' : 'warning';
         
         item.innerHTML = `
@@ -1365,11 +1368,11 @@ async function listBatchFiles() {
                             <i class="fas fa-list"></i> Extração por lista ${idx + 1}
                         </h4>
                         <p style="color: #94a3b8; margin-bottom: 15px;">
-                            ${extraction.total_groups} grupo(s) · ${extraction.total_members || 0} membros
+                            ${extraction.total_groups} grupo(s) · ${extraction.total_members || 0} registros no total (pode haver membros repetidos entre grupos). Importe o índice neste login para carregar todos os arquivos; um arquivo de grupo contém apenas os membros daquele grupo.
                         </p>
                         ${extraction.index_file ? `
                             <button class="btn btn-primary" onclick="downloadBatchFile('${extraction.index_file}')" style="width: 100%; margin-bottom: 12px;">
-                                <i class="fas fa-file-alt"></i> Baixar índice (${extraction.index_file})
+                                <i class="fas fa-file-alt"></i> Baixar índice para importar todos os grupos
                             </button>
                         ` : ''}
                         <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px;">
@@ -2420,7 +2423,11 @@ socket.on('progress', (data) => {
 });
 
 socket.on('extraction_complete', (data) => {
-    if (data.split && data.batches > 0) {
+    if (data.list) {
+        addLog('extract-logs', `✅ Extração por lista: ${data.count} registros em ${(data.files || []).length} arquivos. O total pode incluir membros repetidos entre grupos.`, 'success');
+        addLog('extract-logs', `📋 Para importar todos os grupos neste login, baixe e importe o índice ${data.index_file}. Um arquivo individual importa apenas aquele grupo.`, 'info');
+        showNotification('Extração por lista concluída. Baixe o índice em Arquivos extraídos para importar todos os grupos.', 'success');
+    } else if (data.split && data.batches > 0) {
         // Extração com divisão em lotes
         addLog('extract-logs', `✅ Extração completa! ${data.count} membros extraídos`, 'success');
         addLog('extract-logs', `📦 Dividido em ${data.batches} lotes:`, 'info');

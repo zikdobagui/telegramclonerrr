@@ -267,9 +267,11 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request.admin_rights.manage_topics)
         self.assertTrue(request.admin_rights.post_stories)
         self.assertTrue(request.admin_rights.manage_direct_messages)
-        self.assertTrue(request.admin_rights.manage_ranks)
-        self.assertTrue(request.admin_rights.manage_linked_peers)
-        self.assertTrue(request.admin_rights.manage_welcome_messages)
+        from telethon.tl.types import ChatAdminRights
+        for field in ('manage_ranks', 'manage_linked_peers', 'manage_welcome_messages'):
+            if hasattr(ChatAdminRights(), field):
+                self.assertTrue(getattr(request.admin_rights, field))
+        bytes(request.admin_rights)  # Verify the installed Telegram schema can serialize these rights.
         client.get_input_entity.assert_awaited_once_with('@example_user')
 
     async def test_member_count_uses_full_channel_and_does_not_guess_missing_count(self):
@@ -379,6 +381,32 @@ class CampaignStoreTests(unittest.TestCase):
 
     def leads(self, count=10):
         return self.store.import_leads('leads.json', json.dumps({'members': [{'id': 100 + n, 'username': f'lead_{n}', 'access_hash': 9000000000000000000 + n} for n in range(count)]}).encode(), cid=next(iter(self.store.snapshot()['campaigns']), {}).get('id'))
+
+    def test_import_extraction_index_loads_all_groups_and_counts_duplicates(self):
+        cid, _ = self.task()
+        files = []
+        for number, ids in enumerate(([101, 102], [102, 103]), 1):
+            name = f'members_export_grupo_{number:02}_test.json'
+            Path(self.temp.name, name).write_text(json.dumps({
+                'source_group_link': f'https://t.me/source{number}',
+                'members': [{'id': uid} for uid in ids],
+            }), encoding='utf-8')
+            files.append({'filename': name})
+        stats = self.store.import_leads('index.json', json.dumps({'files': files}).encode(), cid=cid)
+        self.assertEqual(stats['read'], 4)
+        self.assertEqual(stats['task_total'], 3)
+        self.assertEqual(stats['duplicates'], 1)
+        self.assertTrue(all(row.get('source_group_link') for row in self.store.export_leads(cid)))
+        self.assertTrue(any('4 registros lidos' in event['message'] for event in self.store.snapshot()['campaigns'][0]['events']))
+
+    def test_import_extraction_index_rejects_missing_or_unsafe_files_without_replacing(self):
+        cid, _ = self.task()
+        self.leads(2)
+        for name in ('members_export_grupo_missing.json', '../members_export_grupo_test.json',
+                     'members_export_grupo_..\\outside.json'):
+            with self.assertRaises(ValueError):
+                self.store.import_leads('index.json', json.dumps({'files': [{'filename': name}]}).encode(), cid=cid)
+            self.assertEqual(self.store.lead_count(cid), 2)
 
     def test_recovery_releases_legacy_contacts_confirmed_absent(self):
         cid, groups = self.task()
