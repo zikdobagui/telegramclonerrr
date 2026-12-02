@@ -18,6 +18,11 @@ from group_campaigns import (CampaignStore, TelegramCampaignGateway, admin_repai
 
 
 class InviteResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_delivery_without_resolved_identity_stays_unconfirmed(self):
+        gateway = TelegramCampaignGateway({}, {}, ())
+        self.assertIsNone(await gateway.check_delivery(
+            {'creator': 'owner'}, {'id': 1, 'resolved_id': None}))
+
     def test_admin_repair_accepts_waiting_creator_sessions(self):
         self.assertTrue(creator_session_available({'active': True, 'status': 'flood'}))
         self.assertTrue(creator_session_available({'active': True, 'status': 'waiting'}))
@@ -848,7 +853,7 @@ class CampaignStoreTests(unittest.TestCase):
         self.store.recover()
         self.assertEqual(len(self.store.export_leads(cid)), 2)
 
-    def test_reference_retries_stop_after_three_accounts_and_continue_with_next_lead(self):
+    def test_reference_retries_use_all_selected_accounts_then_continue_with_next_lead(self):
         names = [f'account-{index}' for index in range(58)]
         cid = self.store.create({'name': 'Bounded retries', 'count': 1, 'daily_limit': 35}, names)
         group = self.store.groups(cid)[0]
@@ -856,10 +861,10 @@ class CampaignStoreTests(unittest.TestCase):
         self.store.state(cid, 'running')
         self.leads(4)
         ids = []
-        for index, name in enumerate(names[:3]):
+        for index, name in enumerate(names):
             delivery = self.store.claim(cid, group['id'], session_name=name)
             ids.append(delivery['id'])
-            self.assertEqual(self.store.reference_failed(delivery['id'], name, names, 'hash indisponível'), index == 2)
+            self.assertEqual(self.store.reference_failed(delivery['id'], name, names, 'hash indisponível'), index == len(names) - 1)
         self.assertEqual(len(set(ids)), 1)
         following = self.store.claim(cid, group['id'], session_name=names[3])
         self.assertNotEqual(following['id'], ids[0])
@@ -869,7 +874,7 @@ class CampaignStoreTests(unittest.TestCase):
         with self.store.db() as conn:
             self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (ids[0],)).fetchone()['status'], 'unresolved')
 
-    def test_parallel_batch_does_not_cycle_one_unresolvable_lead_through_58_accounts(self):
+    def test_parallel_batch_tries_unresolved_reference_with_all_selected_accounts(self):
         from group_campaigns import parallel_group_additions, LeadReferenceInvalidError
         names = [f'account-{index}' for index in range(58)]
         cid = self.store.create({'name': 'Retry cap', 'count': 1, 'daily_limit': 35}, names)
@@ -885,8 +890,8 @@ class CampaignStoreTests(unittest.TestCase):
                 raise LeadReferenceInvalidError('referência indisponível')
 
         asyncio.run(parallel_group_additions(self.store, cid, group, Gateway(), names, self.store.get(cid)['settings']))
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(len(set(calls)), 3)
+        self.assertEqual(len(calls), len(names))
+        self.assertEqual(len(set(calls)), len(names))
         task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
         self.assertEqual(task['counts'], {'unresolved': 1})
         self.assertEqual(task['groups'][0]['today'], 0)
@@ -1834,15 +1839,42 @@ class CampaignStoreTests(unittest.TestCase):
 
         async def run_briefly():
             with patch('group_campaigns.time.sleep', return_value=None):
-                await asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=0.05)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=0.05)
 
         asyncio.run(run_briefly())
-        self.assertEqual(self.store.get(cid)['status'], 'paused')
+        self.assertEqual(self.store.get(cid)['status'], 'running')
         self.assertEqual(self.store.snapshot()['campaigns'][0]['counts'], {'unknown': 1})
         self.store.state(cid, 'running')
         self.store.group_update(group['id'], status='ready')
         with patch('group_campaigns.time.time', return_value=__import__('time').time() + 86401):
             self.assertIsNone(self.store.claim(cid, group['id']))
+
+    def test_unknown_delivery_retries_only_after_telegram_confirms_contact_is_absent(self):
+        from group_campaigns import campaign_loop
+        cid, groups = self.task()
+        self.leads(1)
+        calls = []
+
+        class Gateway:
+            async def invite(gateway, group, name, payload, reserve_identity):
+                calls.append(payload['id'])
+                if len(calls) == 1:
+                    raise TimeoutError('Resposta perdida')
+                self.store.state(cid, 'paused')
+                return True
+
+            async def check_delivery(gateway, group, delivery):
+                return False
+
+            async def close(gateway):
+                pass
+
+        with patch('group_campaigns.random.randint', return_value=0):
+            asyncio.run(asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=2))
+        self.assertEqual(calls, [calls[0], calls[0]])
+        self.assertEqual(self.store.groups(cid)[0]['today_added'], 1)
+        self.assertEqual(self.store.snapshot()['campaigns'][0]['counts'], {'added': 1})
 
 
 class CampaignApiTests(unittest.TestCase):

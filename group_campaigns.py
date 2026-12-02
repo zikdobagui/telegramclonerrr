@@ -15,7 +15,6 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
-REFERENCE_SESSION_LIMIT = 3
 BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
 
 
@@ -584,6 +583,15 @@ class CampaignStore:
                 raise ValueError('Tarefa não encontrada')
             conn.execute("UPDATE deliveries SET status='unknown',error='Tentativa anterior interrompida; aguardando reconciliação, sem reenvio automático.' WHERE campaign_id=? AND status='sending'", (cid,))
             settings = json.loads(campaign['settings'])
+            session_limit = max(1, len(set(settings.get('sessions', []))))
+            # Old releases stopped reference retries after only three accounts.
+            # Reopen those contacts when this task has more selected sessions.
+            conn.execute('''UPDATE deliveries SET status='retry',error='Retomada: outras sessões selecionadas ainda podem resolver esta referência.'
+                            WHERE campaign_id=? AND status='unresolved'
+                              AND (SELECT count(*) FROM delivery_reference_failures failure
+                                   WHERE failure.delivery_id=deliveries.id) > 0
+                              AND (SELECT count(*) FROM delivery_reference_failures failure
+                                   WHERE failure.delivery_id=deliveries.id) < ?''', (cid, session_limit))
             if len(settings.get('sessions', [])) > 1 and not settings.get('parallel_sessions'):
                 settings['parallel_sessions'] = True
                 conn.execute('UPDATE campaigns SET settings=? WHERE id=?', (json.dumps(settings), cid))
@@ -746,10 +754,10 @@ class CampaignStore:
                 if group['status'] == 'error' and group['error'].startswith('[CONFIRMACAO_PENDENTE]'):
                     conn.execute("UPDATE groups SET status='ready',error='' WHERE id=?", (group['id'],))
                     group.update(status='ready', error='')
-                usage = conn.execute("SELECT sum(status IN ('added','sending')),sum(status='added'),sum(status='unknown') FROM deliveries WHERE campaign_id=? AND slot=? AND day=? AND status IN ('added','sending','unknown')", (cid, group['slot'], cycle)).fetchone()
+                usage = conn.execute("SELECT sum(status IN ('added','sending')),sum(status='added') FROM deliveries WHERE campaign_id=? AND slot=? AND day=? AND status IN ('added','sending')", (cid, group['slot'], cycle)).fetchone()
                 group['today'] = usage[0] or 0
-                group['unconfirmed'] = usage[2] or 0
                 group['today_added'] = usage[1] or 0
+                group['unconfirmed'] = conn.execute("SELECT count(*) FROM deliveries WHERE group_id=? AND status='unknown'", (group['id'],)).fetchone()[0]
                 row = conn.execute('SELECT username,user_id,status,updated FROM ownership_transfers WHERE group_id=?', (group['id'],)).fetchone()
                 group['ownership'] = dict(row) if row else None
                 row = conn.execute('SELECT status FROM group_deletions WHERE group_id=?', (group['id'],)).fetchone()
@@ -1055,6 +1063,16 @@ class CampaignStore:
                 ''').fetchone()
                 if untried:
                     return False
+                unknown = conn.execute('''
+                    SELECT 1 FROM deliveries delivery
+                    JOIN leads lead ON lead.id=delivery.lead_id
+                    JOIN exhausted_selected selected ON selected.id=COALESCE(lead.canonical_id,lead.id)
+                    LEFT JOIN exhausted_excluded excluded ON excluded.id=selected.id
+                    WHERE delivery.campaign_id=? AND delivery.scope=?
+                      AND delivery.status='unknown' AND excluded.id IS NULL LIMIT 1
+                ''', (cid, scope)).fetchone()
+                if unknown:
+                    return False
                 retry = conn.execute('''
                     SELECT 1 FROM deliveries delivery
                     JOIN leads lead ON lead.id=delivery.lead_id
@@ -1062,7 +1080,11 @@ class CampaignStore:
                       ON selected.id=COALESCE(lead.canonical_id,lead.id)
                     LEFT JOIN exhausted_excluded excluded ON excluded.id=selected.id
                     WHERE delivery.campaign_id=? AND delivery.scope=?
-                      AND delivery.status='retry' AND excluded.id IS NULL
+                      AND delivery.status IN ('retry','unresolved') AND excluded.id IS NULL
+                      AND (delivery.status='retry' OR EXISTS (
+                          SELECT 1 FROM delivery_reference_failures attempted
+                          WHERE attempted.delivery_id=delivery.id
+                      ))
                       AND (SELECT count(*) FROM delivery_reference_failures failure
                            WHERE failure.delivery_id=delivery.id) < ?
                       AND EXISTS (
@@ -1073,7 +1095,7 @@ class CampaignStore:
                                 AND attempted.session_name=configured.name
                           )
                       ) LIMIT 1
-                ''', (cid, scope, REFERENCE_SESSION_LIMIT)).fetchone()
+                ''', (cid, scope, max(1, len(set(session_names))))).fetchone()
                 if retry:
                     return False
         return True
@@ -1123,6 +1145,7 @@ class CampaignStore:
             if not campaign or campaign['status'] != 'running' or not group or group['status'] != 'ready':
                 return result(None, 'o grupo não está pronto para receber leads')
             settings = json.loads(campaign['settings'])
+            session_limit = max(1, len(set(settings.get('sessions', []))))
             scope = group['slot'] if settings['dedup'] == 'group' else 0
             day, _ = self.quota_cycle(conn, cid, group['slot'] if settings['limit_scope'] == 'group' else 0, create=True)
             params = [cid, day]
@@ -1152,11 +1175,15 @@ class CampaignStore:
                 SELECT d.id,d.lead_id,l.payload FROM deliveries d JOIN leads l ON l.id=d.lead_id
                 JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
                 LEFT JOIN claim_excluded excluded ON excluded.id=COALESCE(l.canonical_id,l.id)
-                WHERE d.campaign_id=? AND d.scope=? AND d.status='retry' AND excluded.id IS NULL
+                WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND excluded.id IS NULL
+                AND (d.status='retry' OR EXISTS (
+                    SELECT 1 FROM delivery_reference_failures attempted
+                    WHERE attempted.delivery_id=d.id
+                ))
                 AND (SELECT count(*) FROM delivery_reference_failures f WHERE f.delivery_id=d.id) < ?
                 AND NOT EXISTS (SELECT 1 FROM delivery_reference_failures f
                                 WHERE f.delivery_id=d.id AND f.session_name=?)
-                ORDER BY d.id LIMIT 1""", (cid, scope, REFERENCE_SESSION_LIMIT, session_name or '')).fetchone()
+                ORDER BY d.id LIMIT 1""", (cid, scope, session_limit, session_name or '')).fetchone()
             if retry:
                 conn.execute("UPDATE deliveries SET status='sending',error='',day=?,session_name=?,resolved_hash=NULL,group_id=?,slot=? WHERE id=?", (day, session_name, gid, group['slot'], retry['id']))
                 return result({'id': retry['id'], 'lead_id': retry['lead_id'], 'payload': json.loads(retry['payload'])})
@@ -1232,11 +1259,12 @@ class CampaignStore:
         with self.db() as conn:
             conn.execute('INSERT OR REPLACE INTO delivery_reference_failures VALUES(?,?,?)', (did, name, str(error)[:1000]))
             attempted = {row['session_name'] for row in conn.execute('SELECT session_name FROM delivery_reference_failures WHERE delivery_id=?', (did,))}
-            exhausted = set(names) <= attempted or len(attempted) >= REFERENCE_SESSION_LIMIT
+            session_limit = max(1, len(set(names)))
+            exhausted = set(names) <= attempted or len(attempted) >= session_limit
             conn.execute('UPDATE deliveries SET status=?,error=? WHERE id=?',
                          ('unresolved' if exhausted else 'retry', str(error)[:1000], did))
             delivery = conn.execute('SELECT campaign_id,lead_id FROM deliveries WHERE id=?', (did,)).fetchone()
-            message = f'não resolvido após {len(attempted)} conta(s); limite de tentativas por contato atingido nesta importação. Contato preservado na base e na exportação; seguindo para outros leads' if exhausted else f'referência indisponível nesta sessão; {len(attempted)}/{min(REFERENCE_SESSION_LIMIT, len(set(names)))} contas tentadas. Outra sessão poderá tentar; contato preservado'
+            message = f'não resolvido após {len(attempted)} de {session_limit} contas selecionadas. Contato preservado; todas as contas disponíveis foram tentadas.' if exhausted else f'referência indisponível nesta sessão; {len(attempted)}/{session_limit} contas tentadas. Outra sessão poderá tentar; contato preservado'
             conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
                          (delivery['campaign_id'], f"Lead #{delivery['lead_id']} · sessão {name}: {message}.", time.time()))
         return exhausted
@@ -1277,7 +1305,24 @@ class CampaignStore:
             for row in affected:
                 conn.execute("UPDATE deliveries SET status='retry' WHERE campaign_id=? AND lead_id=? AND status='failed'", (row['campaign_id'], row['lead_id']))
             conn.execute("DELETE FROM campaign_lead_exclusions WHERE reason IN ('LeadReferenceInvalidError','UserIdInvalidError')")
-            conn.execute("UPDATE deliveries SET status='unresolved' WHERE status='retry' AND id IN (SELECT delivery_id FROM delivery_reference_failures GROUP BY delivery_id HAVING count(*)>=?)", (REFERENCE_SESSION_LIMIT,))
+            conn.execute("""UPDATE deliveries SET status='retry',error='Retomada: outras sessões selecionadas ainda podem resolver esta referência.'
+                            WHERE status='unresolved' AND id IN (
+                                SELECT delivery.id FROM deliveries delivery
+                                JOIN campaigns campaign ON campaign.id=delivery.campaign_id
+                                WHERE (SELECT count(*) FROM delivery_reference_failures failure
+                                       WHERE failure.delivery_id=delivery.id) > 0
+                                  AND (SELECT count(*) FROM delivery_reference_failures failure
+                                       WHERE failure.delivery_id=delivery.id) <
+                                      max(1, json_array_length(json_extract(campaign.settings, '$.sessions')))
+                            )""")
+            conn.execute("""UPDATE deliveries SET status='unresolved'
+                            WHERE status='retry' AND id IN (
+                                SELECT failure.delivery_id FROM delivery_reference_failures failure
+                                JOIN deliveries delivery ON delivery.id=failure.delivery_id
+                                JOIN campaigns campaign ON campaign.id=delivery.campaign_id
+                                GROUP BY failure.delivery_id
+                                HAVING count(*) >= max(1, json_array_length(json_extract(campaign.settings, '$.sessions')))
+                            )""")
             # Older releases paused running tasks on restart. This exact note
             # distinguishes those automatic pauses from an explicit user pause.
             conn.execute("UPDATE campaigns SET status='running',error='' WHERE status='paused' AND error='Servidor reiniciado. Clique em Iniciar para continuar.'")
@@ -1848,7 +1893,9 @@ class TelegramCampaignGateway:
         from telethon.errors import UserNotParticipantError
         uid = delivery.get('resolved_id')
         if not uid:
-            return False
+            # Without a resolved Telegram identity, absence cannot be proven.
+            # Keep the result pending instead of risking a duplicate invitation.
+            return None
         data_dir = self.paths.get('data_dir', '')
         audit = getattr(self, 'audit', lambda message: None)
 
@@ -1875,10 +1922,17 @@ class TelegramCampaignGateway:
                 return False
 
         candidates = list(dict.fromkeys([group['creator'], delivery.get('session_name'), *self.sessions]))
+        candidates = [name for name in candidates
+                      if name and name in self.sessions and name not in frozen_sessions(data_dir)]
+        if candidates:
+            rotations = getattr(self, '_delivery_check_offsets', None)
+            if rotations is None:
+                rotations = self._delivery_check_offsets = {}
+            key = (group.get('id'), delivery.get('id', uid))
+            start = rotations.get(key, 0) % len(candidates)
+            candidates = candidates[start:] + candidates[:start]
         tried = 0
         for name in candidates:
-            if not name or name not in self.sessions or name in frozen_sessions(data_dir):
-                continue
             tried += 1
             try:
                 result = await asyncio.wait_for(inspect(name), timeout=10)
@@ -1892,6 +1946,8 @@ class TelegramCampaignGateway:
                 else:
                     audit(f'Sessão {name}: consulta de confirmação indisponível ({type(error).__name__}); verificando por outra conta disponível.')
             if tried >= 3:
+                if candidates:
+                    rotations[key] = (start + 3) % len(candidates)
                 break
         return None
 
@@ -2212,6 +2268,7 @@ async def campaign_loop(store, cid, gateway):
     turn = 0
     warm_failures = {}
     next_confirmation_check = {}
+    next_confirmation_index = {}
     data_dir = os.path.dirname(store.path)
     store.event_recent(cid, f'Executor da tarefa iniciado: {len(names)} sessão(ões) configurada(s). O histórico mostrará cada adição ou motivo de espera.', seconds=30)
 
@@ -2251,21 +2308,34 @@ async def campaign_loop(store, cid, gateway):
                         with store.db() as conn:
                             cycle, _ = store.quota_cycle(conn, cid, group['slot'] if settings['limit_scope'] == 'group' else 0)
                             conn.execute("UPDATE deliveries SET status='unknown',error='Reserva sem executor ativo; aguardando reconciliação sem reenvio.' WHERE group_id=? AND day=? AND status='sending'", (gid, cycle))
-                            pending = [dict(row) for row in conn.execute("SELECT * FROM deliveries WHERE group_id=? AND day=? AND status='unknown'", (gid, cycle))]
-                        unresolved = 0
-                        for delivery in pending:
+                        with store.db() as conn:
+                            pending = [dict(row) for row in conn.execute(
+                                "SELECT * FROM deliveries WHERE group_id=? AND status='unknown' ORDER BY id", (gid,))]
+                        pending_count = len(pending)
+                        cursor = next_confirmation_index.get(gid, 0)
+                        if pending:
+                            cursor %= pending_count
+                            pending = (pending + pending)[cursor:cursor + min(10, pending_count)]
+                            next_confirmation_index[gid] = (cursor + len(pending)) % pending_count
+                            store.event_recent(cid, f"Grupo {group['slot']}: verificando {len(pending)} de {pending_count} contatos sem confirmação. Só serão reenviados se o Telegram confirmar que não estão no grupo.", seconds=60)
+
+                        async def inspect_delivery(delivery):
                             try:
-                                confirmed = await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=30)
+                                return delivery, await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=30)
                             except Exception as error:
-                                confirmed = None
                                 store.event_recent(cid, f"Grupo {group['slot']}: consulta de confirmação indisponível ({type(error).__name__}).")
+                                return delivery, None
+
+                        confirmations = await asyncio.gather(*(inspect_delivery(delivery) for delivery in pending))
+                        unresolved = 0
+                        for delivery, confirmed in confirmations:
                             if confirmed is None:
                                 unresolved += 1
-                            else:
-                                store.finish(delivery['id'], 'added' if confirmed else 'retry', '' if confirmed else 'Reconciliação: lead não participa do grupo; liberado para nova tentativa.')
-                                store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} {'adicionado e confirmado pela reconciliação' if confirmed else 'não localizado no grupo; liberado para nova tentativa' }.")
+                                continue
+                            store.finish(delivery['id'], 'added' if confirmed else 'retry', '' if confirmed else 'Reconciliação: lead não participa do grupo; vaga liberada com segurança para nova tentativa.')
+                            store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} {'adicionado e confirmado pela reconciliação' if confirmed else 'não localizado no grupo; liberado para nova tentativa segura' }.")
                         if unresolved:
-                            store.event_recent(cid, f"Grupo {group['slot']}: {unresolved} adição(ões) sem confirmação preservada(s) no histórico. Continuando com outros leads até atingir a meta confirmada; o total real pode exceder a meta.")
+                            store.event_recent(cid, f"Grupo {group['slot']}: {unresolved} contatos seguem sem confirmação; ficam preservados e outros leads continuam.", seconds=60)
                     if store.get(cid)['status'] != 'running':
                         break
                     # Re-read after reconciliation. Unknown outcomes never consume
