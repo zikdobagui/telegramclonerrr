@@ -12,9 +12,16 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 REFERENCE_SESSION_LIMIT = 3
+BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
+
+
+def brasilia_time(value, fmt='%d/%m/%Y %H:%M'):
+    """Format legacy local timestamps in the timezone shown by the dashboard."""
+    return datetime.fromtimestamp(value.timestamp(), BRASILIA_TIMEZONE).strftime(fmt)
 
 LEGACY_CHANNEL_CONSTRUCTOR = '0aadfc8f'
 LEGACY_CHAT_INVITE_CONSTRUCTOR = 'cde0ec40'
@@ -279,7 +286,7 @@ def session_wait_details(data_dir, session_names):
             result.append({
                 'name': name,
                 'until': until.timestamp(),
-                'until_text': until.strftime('%d/%m/%Y %H:%M'),
+                'until_text': brasilia_time(until),
                 'reason': str(detail.get('reason') or 'Limitação/flood registrada anteriormente.'),
                 'kind': str(detail.get('kind') or ''),
             })
@@ -2072,10 +2079,11 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
             if not active():
                 return
             if session_wait_until(data_dir, name):
-                while active() and session_wait_until(data_dir, name):
-                    await asyncio.sleep(1)
-                if not active():
-                    return
+                # A restricted account must leave this batch immediately. Waiting
+                # here ties up one worker per flooded session and can make a large
+                # pool look stalled while healthy accounts still have work.
+                store.event_recent(cid, f'Sessão {name}: em espera do Telegram; saiu desta tentativa. As demais sessões continuam.', seconds=300)
+                return
             async with claim_gate:
                 delivery, reason = await asyncio.to_thread(store.claim, cid, gid, diagnose=True, session_name=name)
             if not delivery:
@@ -2131,11 +2139,13 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 if session_restriction(error):
                     until = place_session_on_wait(data_dir, name, error)
                     store.finish(delivery['id'], 'retry', f'{type(error).__name__}: {error}')
-                    store.event(cid, f"{prefix}: sessão em espera até {until.strftime('%d/%m/%Y %H:%M:%S')} ({type(error).__name__}). Voltará a ser testada automaticamente após a espera; as outras sessões continuam no mesmo grupo.")
+                    store.event(cid, f"{prefix}: Telegram colocou esta sessão em espera até {brasilia_time(until, '%d/%m/%Y %H:%M:%S')} BRT. O contato foi preservado; outras sessões continuam.")
                     owned_deliveries.pop(delivery['id'], None)
-                    while active() and session_wait_until(data_dir, name):
-                        await asyncio.sleep(1)
-                    continue
+                    if len(names) == 1:
+                        while active() and session_wait_until(data_dir, name):
+                            await asyncio.sleep(1)
+                        continue
+                    return
                 definite = type(error).__name__ in {
                     'LeadResolutionError', 'LeadReferenceInvalidError', 'UserPrivacyRestrictedError', 'UserNotMutualContactError',
                     'InputUserDeactivatedError', 'UserIdInvalidError', 'UserNotParticipantError',
@@ -2175,14 +2185,18 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                         owned_deliveries.pop(did, None)
 
     # Always drain in-flight requests before changing group or closing clients.
-    batch = asyncio.gather(*(run_account(name) for name in names), return_exceptions=True)
+    session_waits = {item['name'] for item in session_wait_details(data_dir, names)}
+    available_names = [name for name in names if name not in session_waits]
+    for name in sorted(session_waits):
+        store.event_recent(cid, f'Sessão {name}: em espera do Telegram; fora desta tentativa. As sessões disponíveis seguem trabalhando.', seconds=300)
+    batch = asyncio.gather(*(run_account(name) for name in available_names), return_exceptions=True)
     try:
         results = await batch
     finally:
         if not batch.done():
             batch.cancel()
             await asyncio.gather(batch, return_exceptions=True)
-    for name, result in zip(names, results):
+    for name, result in zip(available_names, results):
         if isinstance(result, BaseException):
             store.event(cid, f"Grupo {group['slot']}: executor da sessão {name} interrompido ({type(result).__name__}). Confira os resultados pendentes antes de reenviar.")
 
@@ -2300,17 +2314,18 @@ async def campaign_loop(store, cid, gateway):
                             index = group['message_index']
                             store.group_update(gid, next_message=time.time() + settings['warm_interval'] * 60, message_index=index + 1)
                             store.event(cid, f"Grupo {group['slot']}: preparando envio de aquecimento.")
-                            operation_session = names[index % len(names)]
-                            if session_wait_until(data_dir, operation_session):
+                            warm_sessions = [name for name in names if not session_wait_until(data_dir, name)]
+                            if not warm_sessions:
                                 continue
+                            operation_session = warm_sessions[index % len(warm_sessions)]
                             messages = settings['messages']
                             images = settings.get('images', [])
                             content_index = index % (len(messages) + len(images))
                             if content_index < len(messages):
-                                await gateway.warm(group, names[index % len(names)], messages[content_index])
+                                await gateway.warm(group, operation_session, messages[content_index])
                             else:
                                 image = os.path.join(os.path.dirname(store.path), 'campaign_media', images[content_index - len(messages)])
-                                await gateway.warm(group, names[index % len(names)], '', image=image)
+                                await gateway.warm(group, operation_session, '', image=image)
                             warm_failures.pop(gid, None)
                             store.event(cid, f"Grupo {group['slot']}: conteúdo de aquecimento enviado.")
                             worked = True
@@ -2325,6 +2340,8 @@ async def campaign_loop(store, cid, gateway):
                                 for name in names
                             ]
                             store.event_once(cid, 'Todas as sessões desta tarefa estão indisponíveis. Nenhum lead foi enviado. A tarefa continua ativa e testará novamente assim que a próxima espera vencer. ' + ' | '.join(blocked))
+                            next_wait = min((waits[name]['until'] for name in waits if waits[name].get('until')), default=None)
+                            await wait(max(1, min(60, next_wait - time.time())) if next_wait else 60)
                             continue
                         expired = expired_session_waits(data_dir, names)
                         if expired:
@@ -2401,7 +2418,7 @@ async def campaign_loop(store, cid, gateway):
                                     restriction_errors.append((candidate, error, until))
                                     store.event(
                                         cid,
-                                        f"Sessão {candidate} entrou em espera até {until.strftime('%d/%m/%Y %H:%M')}: conta limitada pelo Telegram ({type(error).__name__}: {error}). A tarefa seguirá com as outras sessões."
+                                        f"Sessão {candidate} entrou em espera até {brasilia_time(until)} BRT: limite temporário do Telegram ({type(error).__name__}). A tarefa seguirá com as outras sessões."
                                     )
                             if used_session is None:
                                 if reference_exhausted:
