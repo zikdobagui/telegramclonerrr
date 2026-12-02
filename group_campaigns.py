@@ -193,6 +193,12 @@ def session_restriction(error):
     ))
 
 
+def session_start_wait_message(name):
+    return (f'Sessão {name} já está marcada com limitação/flood. FloodWait com prazo '
+            'retoma automaticamente quando a espera termina; PeerFlood ou limitação '
+            'sem prazo exige revisão da conta no @SpamBot.')
+
+
 def frozen_account(error):
     for _ in range(6):
         if error is None:
@@ -992,6 +998,78 @@ class CampaignStore:
     def lead_count(self, cid):
         with self.db() as conn:
             return self._lead_count(conn, cid)
+
+    def current_base_exhausted(self, cid, session_names):
+        """Whether every currently selected identity is terminal in each runnable scope."""
+        task = self.get(cid)
+        groups = self.groups(cid)
+        if any(group['status'] in {'pending', 'warming'} for group in groups):
+            return False
+        ready = [group for group in groups if group['status'] == 'ready']
+        if not ready:
+            return False
+        settings = task['settings']
+        if settings['limit_scope'] == 'group':
+            ready = [group for group in ready if group['today_added'] < group['daily_limit']]
+        elif sum(group['today_added'] for group in ready) >= settings['daily_limit']:
+            return False
+        if not ready:
+            return False
+
+        with self.db() as conn:
+            conn.execute('CREATE TEMP TABLE exhausted_selected(id INTEGER PRIMARY KEY)')
+            conn.execute('''INSERT OR IGNORE INTO exhausted_selected
+                            SELECT COALESCE(lead.canonical_id,lead.id)
+                            FROM campaign_leads link JOIN leads lead ON lead.id=link.lead_id
+                            WHERE link.campaign_id=?''', (cid,))
+            conn.execute('CREATE TEMP TABLE exhausted_excluded(id INTEGER PRIMARY KEY)')
+            conn.execute('''INSERT OR IGNORE INTO exhausted_excluded
+                            SELECT COALESCE(lead.canonical_id,lead.id)
+                            FROM campaign_lead_exclusions exclusion
+                            JOIN leads lead ON lead.id=exclusion.lead_id
+                            WHERE exclusion.campaign_id=?''', (cid,))
+            conn.execute('CREATE TEMP TABLE exhausted_sessions(name TEXT PRIMARY KEY)')
+            conn.executemany('INSERT OR IGNORE INTO exhausted_sessions VALUES(?)',
+                             [(name,) for name in session_names])
+            conn.execute('CREATE TEMP TABLE exhausted_used(id INTEGER PRIMARY KEY)')
+
+            for group in ready:
+                scope = group['slot'] if settings['dedup'] == 'group' else 0
+                conn.execute('DELETE FROM exhausted_used')
+                conn.execute('''INSERT OR IGNORE INTO exhausted_used
+                                SELECT COALESCE(lead.canonical_id,lead.id)
+                                FROM deliveries delivery JOIN leads lead ON lead.id=delivery.lead_id
+                                WHERE delivery.campaign_id=? AND delivery.scope=?''', (cid, scope))
+                untried = conn.execute('''
+                    SELECT 1 FROM exhausted_selected selected
+                    LEFT JOIN exhausted_excluded excluded ON excluded.id=selected.id
+                    LEFT JOIN exhausted_used used ON used.id=selected.id
+                    WHERE excluded.id IS NULL AND used.id IS NULL LIMIT 1
+                ''').fetchone()
+                if untried:
+                    return False
+                retry = conn.execute('''
+                    SELECT 1 FROM deliveries delivery
+                    JOIN leads lead ON lead.id=delivery.lead_id
+                    JOIN exhausted_selected selected
+                      ON selected.id=COALESCE(lead.canonical_id,lead.id)
+                    LEFT JOIN exhausted_excluded excluded ON excluded.id=selected.id
+                    WHERE delivery.campaign_id=? AND delivery.scope=?
+                      AND delivery.status='retry' AND excluded.id IS NULL
+                      AND (SELECT count(*) FROM delivery_reference_failures failure
+                           WHERE failure.delivery_id=delivery.id) < ?
+                      AND EXISTS (
+                          SELECT 1 FROM exhausted_sessions configured
+                          WHERE NOT EXISTS (
+                              SELECT 1 FROM delivery_reference_failures attempted
+                              WHERE attempted.delivery_id=delivery.id
+                                AND attempted.session_name=configured.name
+                          )
+                      ) LIMIT 1
+                ''', (cid, scope, REFERENCE_SESSION_LIMIT)).fetchone()
+                if retry:
+                    return False
+        return True
 
     @staticmethod
     def _delivery_counts(conn, cid):
@@ -2141,10 +2219,11 @@ async def campaign_loop(store, cid, gateway):
                         await store.refresh_member_count(monitored, gateway)
                 groups = store.groups(cid)
             if settings['limit_scope'] == 'group':
-                # Keep the first unfinished healthy group as the destination.
-                # Groups flagged for review are skipped until explicitly resumed.
-                groups = next(([group] for group in groups
-                               if group['status'] != 'error' and group['today_added'] < group['daily_limit']), [])
+                # Try unfinished healthy groups in order. The first one that can
+                # actually reserve work keeps priority; an exhausted lead pool
+                # must not prevent a later group from using its own scope.
+                groups = [group for group in groups
+                          if group['status'] != 'error' and group['today_added'] < group['daily_limit']]
             for group in groups:
                 if store.get(cid)['status'] != 'running':
                     break
@@ -2251,8 +2330,12 @@ async def campaign_loop(store, cid, gateway):
                         if expired:
                             store.event_once(cid, 'Espera de spam/flood encerrada para: ' + ', '.join(expired) + '. A tarefa continua ativa e está testando estas sessões novamente agora.')
                         if settings.get('parallel_sessions', False):
-                            had_work = bool(await parallel_group_additions(store, cid, group, gateway, [name for name in names if name in loaded], settings))
-                            break
+                            group_work = bool(await parallel_group_additions(
+                                store, cid, group, gateway, available_names, settings))
+                            if group_work:
+                                had_work = True
+                                break
+                            continue
                         delivery, waiting_reason = store.claim(cid, gid, diagnose=True)
                         if not delivery:
                             store.group_wait_event(cid, group['slot'], waiting_reason)
@@ -2392,6 +2475,14 @@ async def campaign_loop(store, cid, gateway):
                     # has no eligible lead or has reached its own limit.
                     break
             if not had_work:
+                if store.current_base_exhausted(cid, names):
+                    total = store.lead_count(cid)
+                    message = (f'Base atual esgotada: os {total} contato(s) selecionado(s) já possuem '
+                               'resultado terminal em todos os grupos processáveis. A tarefa foi pausada '
+                               'automaticamente; importe novos contatos ou substitua a lista para continuar.')
+                    store.state(cid, 'paused', message)
+                    store.event_once(cid, message)
+                    break
                 await wait(15)
             else:
                 await asyncio.sleep(0)
@@ -2505,7 +2596,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                     continue
                 usable[name] = info
                 if manager.is_session_flooded(name):
-                    store.event(cid, f'Sessão {name} já está em espera por limitação/flood; a tarefa iniciará e aguardará a liberação automaticamente.')
+                    store.event(cid, session_start_wait_message(name))
             if not usable:
                 raise ValueError('Nenhuma sessão válida disponível para iniciar a tarefa')
             paths = get_paths(username)

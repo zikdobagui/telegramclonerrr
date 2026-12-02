@@ -1512,6 +1512,117 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(self.store.groups(cid)[0]['today_added'], 1)
 
+    def test_campaign_loop_does_not_wait_for_blocked_sessions_when_one_is_available(self):
+        from group_campaigns import (campaign_loop, parallel_group_additions,
+                                     place_session_on_wait)
+        from telethon.errors import FloodWaitError
+        cid, groups = self.task(limit_scope='group', parallel_sessions=True)
+        self.leads(1)
+        place_session_on_wait(self.temp.name, 'two.session',
+                              FloodWaitError(None, capture=120))
+        returned = asyncio.Event()
+        calls = []
+
+        class Gateway:
+            sessions = {'one.session': {}, 'two.session': {}}
+
+            async def invite(gateway, group, name, payload, reserve_identity):
+                calls.append(name)
+                return False
+
+            async def close(gateway):
+                pass
+
+        async def observed_parallel(*args, **kwargs):
+            result = await parallel_group_additions(*args, **kwargs)
+            returned.set()
+            self.store.state(cid, 'paused')
+            return result
+
+        async def run():
+            with patch('group_campaigns.parallel_group_additions', new=observed_parallel), \
+                    patch('group_campaigns.random.randint', return_value=0):
+                await asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=1)
+
+        asyncio.run(run())
+        self.assertTrue(returned.is_set())
+        self.assertEqual(calls, ['one.session'])
+
+    def test_group_scope_skips_exhausted_group_and_processes_next_group(self):
+        from group_campaigns import campaign_loop
+        cid, groups = self.task(limit_scope='group', dedup='group', parallel_sessions=True)
+        self.leads(1)
+        exhausted = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(exhausted['id'], 'failed', 'recusado')
+        calls = []
+
+        class Gateway:
+            sessions = {'one.session': {}, 'two.session': {}}
+
+            async def invite(gateway, group, name, payload, reserve_identity):
+                calls.append(group['slot'])
+                self.store.state(cid, 'paused')
+                return True
+
+            async def close(gateway):
+                pass
+
+        async def run():
+            with patch('group_campaigns.random.randint', return_value=0):
+                await asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=1)
+
+        asyncio.run(run())
+        self.assertEqual(calls, [2])
+        self.assertEqual(self.store.groups(cid)[1]['today_added'], 1)
+
+    def test_campaign_loop_pauses_when_current_base_is_exhausted(self):
+        from group_campaigns import campaign_loop
+        cid, groups = self.task(limit_scope='group', parallel_sessions=True)
+        self.store.import_leads('old.txt', b'@old_person', cid=cid)
+        old = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(old['id'], 'retry', 'retry antigo')
+        self.store.import_leads('current.txt', b'@current_person', cid=cid, mode='replace')
+        current = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(current['id'], 'failed', 'resultado terminal')
+
+        class Gateway:
+            sessions = {'one.session': {}, 'two.session': {}}
+
+            async def close(gateway):
+                pass
+
+        asyncio.run(asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=1))
+
+        task = self.store.snapshot()['campaigns'][0]
+        self.assertEqual(task['status'], 'paused')
+        self.assertIn('base atual', task['error'].lower())
+        exhausted = [event for event in task['events'] if 'base atual' in event['message'].lower()]
+        self.assertEqual(len(exhausted), 1)
+        self.assertIn('importe novos contatos', exhausted[0]['message'].lower())
+
+    def test_current_base_is_not_exhausted_during_group_setup_or_eligible_retry(self):
+        cid, groups = self.task(limit_scope='group', parallel_sessions=True)
+        self.leads(1)
+        delivery = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(delivery['id'], 'failed', 'terminal')
+        names = self.store.get(cid)['settings']['sessions']
+
+        self.store.group_update(groups[1]['id'], status='pending')
+        self.assertFalse(self.store.current_base_exhausted(cid, names))
+        self.store.group_update(groups[1]['id'], status='warming', warm_until=time.time() + 60)
+        self.assertFalse(self.store.current_base_exhausted(cid, names))
+        self.store.group_update(groups[1]['id'], status='ready')
+        self.store.finish(delivery['id'], 'retry', 'pode tentar novamente')
+        self.assertFalse(self.store.current_base_exhausted(cid, names))
+
+    def test_start_wait_notice_distinguishes_timed_flood_from_spam_review(self):
+        from group_campaigns import session_start_wait_message
+        message = session_start_wait_message('one.session')
+        self.assertIn('FloodWait com prazo', message)
+        self.assertIn('retoma automaticamente', message)
+        self.assertIn('PeerFlood', message)
+        self.assertIn('@SpamBot', message)
+
     def test_parallel_pause_drains_inflight_without_new_leads(self):
         from group_campaigns import parallel_group_additions
         cid = self.store.create({'name': 'Parallel pause', 'count': 1, 'daily_limit': 5}, ['one.session', 'two.session'])
