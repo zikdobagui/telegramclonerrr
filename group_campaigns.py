@@ -536,6 +536,19 @@ class CampaignStore:
             if not exists:
                 conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
 
+    def event_recent_prefix(self, cid, prefix, message, seconds=300):
+        """Throttle a changing status message by its stable prefix."""
+        prefix = prefix[:500]
+        with self.db() as conn:
+            exists = conn.execute(
+                'SELECT 1 FROM events WHERE campaign_id=? '
+                'AND substr(message,1,length(?))=? AND created>=? LIMIT 1',
+                (cid, prefix, prefix, time.time() - seconds)
+            ).fetchone()
+            if not exists:
+                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
+                             (cid, message[:1000], time.time()))
+
     def get(self, cid):
         with self.db() as conn:
             row = conn.execute('SELECT * FROM campaigns WHERE id=?', (cid,)).fetchone()
@@ -980,6 +993,25 @@ class CampaignStore:
         with self.db() as conn:
             return self._lead_count(conn, cid)
 
+    @staticmethod
+    def _delivery_counts(conn, cid):
+        conn.execute('CREATE TEMP TABLE IF NOT EXISTS snapshot_selected(id INTEGER PRIMARY KEY)')
+        conn.execute('DELETE FROM snapshot_selected')
+        conn.execute("""
+            INSERT OR IGNORE INTO snapshot_selected
+            SELECT COALESCE(lead.canonical_id,lead.id)
+            FROM campaign_leads link JOIN leads lead ON lead.id=link.lead_id
+            WHERE link.campaign_id=?
+        """, (cid,))
+        return dict(conn.execute("""
+            SELECT d.status,count(*)
+            FROM deliveries d JOIN leads delivered ON delivered.id=d.lead_id
+            JOIN snapshot_selected selected
+              ON selected.id=COALESCE(delivered.canonical_id,delivered.id)
+            WHERE d.campaign_id=?
+            GROUP BY d.status
+        """, (cid,)))
+
     def export_leads(self, cid):
         """Export only this task's selected identities, without delivery/session data."""
         self.get(cid)
@@ -1050,14 +1082,54 @@ class CampaignStore:
               WHERE l.canonical_id IS NULL AND used.id IS NULL AND excluded.id IS NULL
               ORDER BY l.id LIMIT 1""").fetchone()
             if not lead:
-                imported = conn.execute('SELECT count(*) FROM campaign_leads WHERE campaign_id=?', (cid,)).fetchone()[0]
-                counts = {row['status']: row['n'] for row in conn.execute(
-                    'SELECT status,count(*) AS n FROM deliveries WHERE campaign_id=? AND scope=? GROUP BY status', (cid, scope))}
+                imported = conn.execute('SELECT count(*) FROM claim_selected').fetchone()[0]
+                excluded = conn.execute(
+                    'SELECT count(*) FROM claim_excluded excluded '
+                    'JOIN claim_selected selected ON selected.id=excluded.id').fetchone()[0]
+                # One contact can have old delivery rows under aliases that were
+                # merged later. Classify the canonical identity once so this
+                # diagnostic always agrees with the task's unique lead count.
+                history = conn.execute("""
+                    WITH ranked AS (
+                        SELECT selected.id, MAX(CASE d.status
+                                   WHEN 'added' THEN 7 WHEN 'unknown' THEN 6
+                                   WHEN 'sending' THEN 5 WHEN 'unresolved' THEN 4
+                                   WHEN 'retry' THEN 3 WHEN 'failed' THEN 2
+                                   WHEN 'skipped' THEN 1 ELSE 0 END) AS state
+                        FROM deliveries d
+                        JOIN leads history_lead ON history_lead.id=d.lead_id
+                        JOIN claim_selected selected
+                          ON selected.id=COALESCE(history_lead.canonical_id,history_lead.id)
+                        LEFT JOIN claim_excluded excluded ON excluded.id=selected.id
+                        WHERE d.campaign_id=? AND d.scope=? AND excluded.id IS NULL
+                        GROUP BY selected.id
+                    ), identities AS (
+                        SELECT selected.id,COALESCE(ranked.state,0) AS state
+                        FROM claim_selected selected
+                        LEFT JOIN claim_excluded excluded ON excluded.id=selected.id
+                        LEFT JOIN ranked ON ranked.id=selected.id
+                        WHERE excluded.id IS NULL
+                    )
+                    SELECT count(*) AS eligible,
+                           sum(state=7) AS added, sum(state=6) AS unknown,
+                           sum(state=5) AS sending, sum(state=4) AS unresolved,
+                           sum(state=3) AS retry, sum(state=2) AS failed,
+                           sum(state=1) AS skipped
+                    FROM identities
+                """, (cid, scope)).fetchone()
+                labels = (
+                    ('added', 'confirmados'), ('sending', 'em envio'),
+                    ('unknown', 'aguardando confirmação'), ('retry', 'para nova tentativa'),
+                    ('unresolved', 'com referência pendente'), ('failed', 'recusados'),
+                    ('skipped', 'duplicados ignorados'))
+                summary = ', '.join(
+                    f'{history[key] or 0} {label}' for key, label in labels
+                    if history[key]) or 'nenhum histórico registrado'
+                noun = 'contato único' if imported == 1 else 'contatos únicos'
+                removed = f'; {excluded} retirados da base ativa' if excluded else ''
                 reason = 'nenhum contato foi importado para esta tarefa' if not imported else (
-                    'nenhum contato disponível nesta sessão agora; histórico deste destino: ' +
-                    ', '.join(f'{counts.get(status, 0)} {label}' for status, label in (
-                        ('added', 'confirmados'), ('sending', 'em envio'), ('unknown', 'aguardando confirmação'),
-                        ('retry', 'para nova tentativa'), ('unresolved', 'com referência pendente'), ('failed', 'recusados'))))
+                    f'nenhum contato disponível nesta sessão agora; base da tarefa: '
+                    f'{imported} {noun}{removed}; histórico único deste destino: {summary}')
                 return result(None, reason)
             did = conn.execute("INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status,session_name) VALUES(?,?,?,?,?,?,'sending',?)", (cid, gid, group['slot'], lead['id'], scope, day, session_name)).lastrowid
             return result({'id': did, 'lead_id': lead['id'], 'payload': json.loads(lead['payload'])})
@@ -1141,7 +1213,7 @@ class CampaignStore:
                 cleared = conn.execute('SELECT through_id FROM log_clears WHERE campaign_id=?', (cid,)).fetchone()
                 task['logs_cleared_through'] = cleared['through_id'] if cleared else 0
                 task['events'] = [dict(row) for row in conn.execute('SELECT id,message,created FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 500', (cid, task['logs_cleared_through']))]
-                task['counts'] = dict(conn.execute('SELECT status,count(*) FROM deliveries WHERE campaign_id=? GROUP BY status', (cid,)))
+                task['counts'] = self._delivery_counts(conn, cid)
                 task['active_sessions'] = [row['session_name'] for row in conn.execute("SELECT DISTINCT session_name FROM deliveries WHERE campaign_id=? AND status='sending' AND session_name IS NOT NULL", (cid,))]
                 for group in task['groups']:
                     group['added'] = conn.execute("SELECT count(*) FROM deliveries WHERE group_id=? AND status='added'", (group['id'],)).fetchone()[0]
@@ -1921,13 +1993,10 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 return
             if session_wait_until(data_dir, name):
                 states[name] = 'espera Telegram'
-                until = session_wait_until(data_dir, name)
-                store.event_recent(cid, f"Grupo {group['slot']}: sessão {name} aguardando restrição do Telegram até {until.strftime('%d/%m/%Y %H:%M:%S') if until else 'o fim da espera'}.", seconds=60)
                 while active() and session_wait_until(data_dir, name):
                     await asyncio.sleep(1)
                 if not active():
                     return
-                store.event(cid, f"Grupo {group['slot']}: sessão {name} encerrou a espera e retomará as tentativas neste grupo.")
             states[name] = 'selecionando lead no banco'
             async with claim_gate:
                 delivery, reason = await asyncio.to_thread(store.claim, cid, gid, diagnose=True, session_name=name)
@@ -1938,7 +2007,8 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     # next slot without waiting for a slow account to finish.
                     await asyncio.sleep(0.2)
                     continue
-                store.event_recent(cid, f"Grupo {group['slot']}: sessão {name} aguardando porque {reason}.")
+                states[name] = 'sem contato disponível'
+                store.event_recent(cid, f"Grupo {group['slot']}: aguardando porque {reason}.", seconds=300)
                 return
             if store.get(cid)['status'] != 'running':
                 store.finish(delivery['id'], 'retry', 'Pausa solicitada antes do envio do convite.')
@@ -1991,8 +2061,6 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     states[name] = 'espera Telegram'
                     while active() and session_wait_until(data_dir, name):
                         await asyncio.sleep(1)
-                    if active():
-                        store.event(cid, f"Grupo {group['slot']}: sessão {name} encerrou a espera e retomará as tentativas neste grupo.")
                     continue
                 definite = type(error).__name__ in {
                     'LeadResolutionError', 'LeadReferenceInvalidError', 'UserPrivacyRestrictedError', 'UserNotMutualContactError',
@@ -2049,7 +2117,8 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 summary = '; '.join(f'{count} {label}' for label, count in sorted(counts.items()))
                 current_summary = (len(owned_deliveries), summary)
                 if current_summary != last_summary:
-                    store.event_recent(cid, f"Grupo {group['slot']}: executor ativo · {len(owned_deliveries)} tentativa(s) em andamento · {summary}. As sessões em espera retomam após o prazo do Telegram; cada tentativa em andamento tem limite de 120s.", seconds=300)
+                    event_prefix = f"Grupo {group['slot']}: executor ativo"
+                    store.event_recent_prefix(cid, event_prefix, f"{event_prefix} · {len(owned_deliveries)} tentativa(s) em andamento · {summary}. As sessões em espera retomam após o prazo do Telegram; cada tentativa em andamento tem limite de 120s.", seconds=60)
                     last_summary = current_summary
         results = await batch
     finally:
