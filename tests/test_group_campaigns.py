@@ -157,7 +157,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
         client.get_entity.side_effect = ValueError('hash rejected')
-        gateway.resolve = AsyncMock(return_value='source-peer')
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
         client.return_value = SimpleNamespace(users=[User(id=123, access_hash=789)], count=1)
         user = await gateway.resolve_lead(client, 'one', {
             'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
@@ -165,7 +165,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((user.user_id, user.access_hash), (123, 789))
         client.get_input_entity.assert_awaited_once()
         client.get_entity.assert_awaited_once_with(InputUser(123, 456))
-        gateway.resolve.assert_awaited_once_with(client, 'https://t.me/source')
+        gateway.resolve_source_group.assert_awaited_once_with(client, 'https://t.me/source')
         self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
 
     async def test_source_group_failure_is_reported_instead_of_misleading_hash_error(self):
@@ -175,13 +175,25 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
         client.get_entity.side_effect = ValueError('hash rejected')
-        gateway.resolve = AsyncMock(side_effect=RuntimeError('user is not a member'))
+        gateway.resolve_source_group = AsyncMock(side_effect=RuntimeError('user is not a member'))
         with self.assertRaises(LeadReferenceInvalidError) as raised:
             await gateway.resolve_lead(client, 'one', {
                 'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
             })
         self.assertIn('grupo de origem', str(raised.exception))
         self.assertIn('user is not a member', str(raised.exception))
+
+    async def test_public_source_group_is_resolved_by_username_and_joined_once(self):
+        from telethon.errors import UserAlreadyParticipantError
+        gateway = TelegramCampaignGateway({}, {}, ())
+        client = AsyncMock(side_effect=[
+            SimpleNamespace(chats=[SimpleNamespace(id=100, access_hash=200, title='Source', broadcast=False, megagroup=True)]),
+            UserAlreadyParticipantError(None),
+        ])
+        source = await gateway.resolve_source_group(client, 'https://t.me/source_group')
+        self.assertEqual(source.id, 100)
+        self.assertEqual([type(call.args[0]).__name__ for call in client.await_args_list],
+                         ['ResolveUsernameRequest', 'JoinChannelRequest'])
 
     async def test_confirmation_uses_healthy_session_when_owner_is_frozen(self):
         from telethon.errors import FrozenMethodInvalidError
@@ -1040,6 +1052,35 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(self.store.snapshot()['campaigns'][0]['active_lead_count'], 1)
         with self.store.db() as conn:
             self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (delivery['id'],)).fetchone()['status'], 'retry')
+
+    def test_refreshed_source_hash_is_saved_and_reserved_only_for_its_session(self):
+        names = ['collector.session', 'other.session']
+        cid = self.store.create({'name': 'Source cache', 'count': 1, 'daily_limit': 3}, names)
+        group = self.store.groups(cid)[0]
+        self.store.group_update(group['id'], status='ready')
+        self.store.state(cid, 'running')
+        self.store.import_leads('source.json', json.dumps({'source_group_link': 'https://t.me/source',
+            'members': [{'id': 123, 'access_hash': 456}]}).encode(), cid=cid)
+        first = self.store.claim(cid, group['id'], session_name='collector.session')
+        self.assertTrue(self.store.update_lead_access_hash(cid, 'collector.session', 123, 789))
+        self.store.finish(first['id'], 'retry', 'Vai tentar novamente')
+        self.assertIsNone(self.store.claim(cid, group['id'], session_name='other.session'))
+        retry = self.store.claim(cid, group['id'], session_name='collector.session')
+        self.assertEqual(retry['payload']['access_hash'], '789')
+
+    def test_only_designated_source_collector_receives_source_leads(self):
+        names = ['collector.session', 'other.session']
+        cid = self.store.create({'name': 'Single source collector', 'count': 1, 'daily_limit': 3}, names)
+        group = self.store.groups(cid)[0]
+        self.store.group_update(group['id'], status='ready')
+        self.store.state(cid, 'running')
+        self.store.import_leads('source.json', json.dumps({'source_group_link': 'https://t.me/source',
+            'members': [{'id': 123}, {'id': 124}]}).encode(), cid=cid)
+        self.assertEqual(self.store.register_source_collector(cid, 'https://t.me/source', 'collector.session'),
+                         'collector.session')
+        self.assertIsNone(self.store.claim(cid, group['id'], session_name='other.session'))
+        claimed = self.store.claim(cid, group['id'], session_name='collector.session')
+        self.assertEqual(claimed['payload']['id'], 123)
 
     def test_parallel_reference_error_allows_another_session_to_add_same_lead(self):
         from group_campaigns import parallel_group_additions, LeadReferenceInvalidError

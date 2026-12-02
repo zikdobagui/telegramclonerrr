@@ -437,6 +437,15 @@ class CampaignStore:
                 CREATE TABLE IF NOT EXISTS leads (
                     id INTEGER PRIMARY KEY, payload TEXT NOT NULL, created REAL NOT NULL,
                     canonical_id INTEGER REFERENCES leads(id));
+                CREATE TABLE IF NOT EXISTS campaign_lead_references (
+                    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+                    lead_id INTEGER NOT NULL REFERENCES leads(id),
+                    session_name TEXT NOT NULL, access_hash TEXT NOT NULL, updated REAL NOT NULL,
+                    PRIMARY KEY(campaign_id,lead_id,session_name));
+                CREATE TABLE IF NOT EXISTS campaign_source_collectors (
+                    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+                    source_link TEXT NOT NULL, session_name TEXT NOT NULL, updated REAL NOT NULL,
+                    PRIMARY KEY(campaign_id,source_link));
                 CREATE TABLE IF NOT EXISTS campaign_leads (
                     campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
                     lead_id INTEGER NOT NULL REFERENCES leads(id),
@@ -1192,6 +1201,10 @@ class CampaignStore:
                 JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
                 LEFT JOIN claim_excluded excluded ON excluded.id=COALESCE(l.canonical_id,l.id)
                 WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND excluded.id IS NULL
+                AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM campaign_source_collectors owner WHERE owner.campaign_id=? AND owner.source_link=json_extract(l.payload,'$.source_group_link') AND owner.session_name<>?))
+                AND (NOT EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=COALESCE(l.canonical_id,l.id))
+                     OR (? IS NULL AND EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=COALESCE(l.canonical_id,l.id)))
+                     OR EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=COALESCE(l.canonical_id,l.id) AND cached.session_name=?))
                 AND (d.status='retry' OR EXISTS (
                     SELECT 1 FROM delivery_reference_failures attempted
                     WHERE attempted.delivery_id=d.id
@@ -1199,16 +1212,26 @@ class CampaignStore:
                 AND (SELECT count(*) FROM delivery_reference_failures f WHERE f.delivery_id=d.id) < ?
                 AND NOT EXISTS (SELECT 1 FROM delivery_reference_failures f
                                 WHERE f.delivery_id=d.id AND f.session_name=?)
-                ORDER BY d.id LIMIT 1""", (cid, scope, session_limit, session_name or '')).fetchone()
+                ORDER BY d.id LIMIT 1""", (cid, scope, session_name, cid, session_name or '', cid, session_name, cid, cid, session_name or '', session_limit, session_name or '')).fetchone()
             if retry:
                 conn.execute("UPDATE deliveries SET status='sending',error='',day=?,session_name=?,resolved_hash=NULL,group_id=?,slot=? WHERE id=?", (day, session_name, gid, group['slot'], retry['id']))
-                return result({'id': retry['id'], 'lead_id': retry['lead_id'], 'payload': json.loads(retry['payload'])})
+                payload = json.loads(retry['payload'])
+                reference = conn.execute('SELECT session_name,access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND (? IS NULL OR session_name=?) ORDER BY updated DESC LIMIT 1',
+                                         (cid, retry['lead_id'], session_name, session_name or '')).fetchone()
+                if reference:
+                    payload['access_hash'] = reference['access_hash']
+                    payload['_reference_session'] = reference['session_name']
+                return result({'id': retry['id'], 'lead_id': retry['lead_id'], 'payload': payload})
             conn.execute('CREATE TEMP TABLE claim_used(id INTEGER PRIMARY KEY)')
             conn.execute('INSERT OR IGNORE INTO claim_used SELECT COALESCE(l.canonical_id,l.id) FROM deliveries d JOIN leads l ON l.id=d.lead_id WHERE d.campaign_id=? AND d.scope=?', (cid, scope))
             lead = conn.execute("""SELECT l.* FROM claim_selected selected JOIN leads l ON l.id=selected.id
               LEFT JOIN claim_used used ON used.id=l.id LEFT JOIN claim_excluded excluded ON excluded.id=l.id
               WHERE l.canonical_id IS NULL AND used.id IS NULL AND excluded.id IS NULL
-              ORDER BY l.id LIMIT 1""").fetchone()
+                AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM campaign_source_collectors owner WHERE owner.campaign_id=? AND owner.source_link=json_extract(l.payload,'$.source_group_link') AND owner.session_name<>?))
+                AND (NOT EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=l.id)
+                     OR (? IS NULL AND EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=l.id))
+                     OR EXISTS (SELECT 1 FROM campaign_lead_references cached WHERE cached.campaign_id=? AND cached.lead_id=l.id AND cached.session_name=?))
+              ORDER BY l.id LIMIT 1""", (session_name, cid, session_name or '', cid, session_name, cid, cid, session_name or '')).fetchone()
             if not lead:
                 imported = conn.execute('SELECT count(*) FROM claim_selected').fetchone()[0]
                 excluded = conn.execute(
@@ -1265,7 +1288,90 @@ class CampaignStore:
                     f'histórico {history_scope}: {summary}{confirmation}')
                 return result(None, reason)
             did = conn.execute("INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status,session_name) VALUES(?,?,?,?,?,?,'sending',?)", (cid, gid, group['slot'], lead['id'], scope, day, session_name)).lastrowid
-            return result({'id': did, 'lead_id': lead['id'], 'payload': json.loads(lead['payload'])})
+            payload = json.loads(lead['payload'])
+            reference = conn.execute('SELECT session_name,access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND (? IS NULL OR session_name=?) ORDER BY updated DESC LIMIT 1',
+                                     (cid, lead['id'], session_name, session_name or '')).fetchone()
+            if reference:
+                payload['access_hash'] = reference['access_hash']
+                payload['_reference_session'] = reference['session_name']
+            return result({'id': did, 'lead_id': lead['id'], 'payload': payload})
+
+    def update_lead_access_hash(self, cid, session_name, telegram_id, access_hash):
+        return self.update_lead_access_hashes(cid, session_name, [(telegram_id, access_hash)]) > 0
+
+    def update_lead_access_hashes(self, cid, session_name, references):
+        clean = [(int(uid), str(access_hash)) for uid, access_hash in references
+                 if str(uid).isdigit() and str(access_hash or '').isdigit()]
+        if not clean:
+            return 0
+        with self.db() as conn:
+            ids = [uid for uid, _ in clean]
+            aliases = {row['alias']: row['lead_id'] for row in conn.execute(
+                'SELECT alias,lead_id FROM aliases WHERE alias IN (' + ','.join('?' * len(ids)) + ')',
+                [f'id:{uid}' for uid in ids])}
+            lead_ids = set()
+            now = time.time()
+            references_to_store = []
+            for uid, access_hash in clean:
+                lead_id = aliases.get(f'id:{uid}')
+                if not lead_id:
+                    continue
+                canonical = conn.execute('SELECT COALESCE(canonical_id,id) FROM leads WHERE id=?', (lead_id,)).fetchone()
+                if canonical:
+                    lead_ids.add(canonical[0])
+                    references_to_store.append((cid, canonical[0], session_name, access_hash, now))
+            if not references_to_store:
+                return 0
+            conn.executemany('INSERT OR REPLACE INTO campaign_lead_references VALUES(?,?,?,?,?)', references_to_store)
+            placeholders = ','.join('?' * len(lead_ids))
+            params = (cid, *lead_ids)
+            conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN (SELECT id FROM deliveries WHERE campaign_id=? AND lead_id IN ({placeholders}) AND status IN ('retry','unresolved','failed'))", params)
+            conn.execute(f"UPDATE deliveries SET status='retry',error='Hash atualizado pela sessão de origem.' WHERE campaign_id=? AND lead_id IN ({placeholders}) AND status IN ('unresolved','failed')", params)
+            conn.execute(f"DELETE FROM campaign_lead_exclusions WHERE campaign_id=? AND lead_id IN ({placeholders}) AND reason='LeadReferenceExhausted'", params)
+        return len(references_to_store)
+
+    def register_source_collector(self, cid, source_link, session_name):
+        with self.db() as conn:
+            conn.execute('INSERT OR IGNORE INTO campaign_source_collectors VALUES(?,?,?,?)',
+                         (cid, source_link, session_name, time.time()))
+            row = conn.execute('SELECT session_name FROM campaign_source_collectors WHERE campaign_id=? AND source_link=?',
+                               (cid, source_link)).fetchone()
+            return row['session_name'] if row else None
+
+    def get_source_collector(self, cid, source_link):
+        with self.db() as conn:
+            row = conn.execute('SELECT session_name FROM campaign_source_collectors WHERE campaign_id=? AND source_link=?',
+                               (cid, source_link)).fetchone()
+            return row['session_name'] if row else None
+
+    def clear_source_collector(self, cid, source_link, session_name):
+        with self.db() as conn:
+            conn.execute('DELETE FROM campaign_source_collectors WHERE campaign_id=? AND source_link=? AND session_name=?',
+                         (cid, source_link, session_name))
+            conn.execute('''DELETE FROM campaign_lead_references
+                            WHERE campaign_id=? AND session_name=? AND lead_id IN (
+                                SELECT DISTINCT COALESCE(selected.canonical_id,selected.id)
+                                FROM campaign_leads link JOIN leads selected ON selected.id=link.lead_id
+                                WHERE link.campaign_id=? AND json_extract(selected.payload,'$.source_group_link')=?)''',
+                         (cid, session_name, cid, source_link))
+
+    def release_source_collector(self, cid, source_link, session_name):
+        """Release an exhausted scan while retaining hashes already collected."""
+        with self.db() as conn:
+            conn.execute('DELETE FROM campaign_source_collectors WHERE campaign_id=? AND source_link=? AND session_name=?',
+                         (cid, source_link, session_name))
+
+    def lookup_lead_access_hash(self, cid, session_name, telegram_id):
+        with self.db() as conn:
+            alias = conn.execute('SELECT lead_id FROM aliases WHERE alias=?', (f'id:{int(telegram_id)}',)).fetchone()
+            if not alias:
+                return None
+            lead = conn.execute('SELECT COALESCE(canonical_id,id) FROM leads WHERE id=?', (alias['lead_id'],)).fetchone()
+            if not lead:
+                return None
+            row = conn.execute('SELECT access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND session_name=?',
+                               (cid, lead[0], session_name)).fetchone()
+            return row['access_hash'] if row else None
 
     def reference_attempts(self, did):
         with self.db() as conn:
@@ -1288,7 +1394,7 @@ class CampaignStore:
                 message = (f'referência recusada pelas {session_limit} sessões selecionadas; contato retirado da base ativa desta tarefa e mantido no histórico. Último motivo: {detail}')
                 if inserted:
                     conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
-                                 (delivery['campaign_id'], f"Lead #{delivery['lead_id']} removido da base ativa e da exportação da tarefa após falha de referência em todas as sessões. O grupo de origem não foi acessado.", time.time()))
+                                 (delivery['campaign_id'], f"Lead #{delivery['lead_id']} removido da base ativa e da exportação da tarefa após falha de referência em todas as sessões. O grupo de origem não forneceu hash válido.", time.time()))
             else:
                 conn.execute("UPDATE deliveries SET status='retry',error=? WHERE id=?", (str(error)[:1000], did))
                 message = (f'referência indisponível nesta sessão ({detail}); {len(attempted)}/{session_limit} sessões tentadas. Outra sessão poderá tentar; contato preservado')
@@ -1486,6 +1592,8 @@ class TelegramCampaignGateway:
         self.client_locks = {}
         self.invite_links = {}
         self.invite_locks = {}
+        self.source_locks = {}
+        self.source_scan_state = {}
 
     async def client(self, name):
         async with self.client_locks.setdefault(name, asyncio.Lock()):
@@ -1538,6 +1646,26 @@ class TelegramCampaignGateway:
         entity = await client.get_entity(reference)
         await client(JoinChannelRequest(entity))
         return entity
+
+    async def resolve_source_group(self, client, reference):
+        """Join and resolve a source chat without depending on stale entity cache entries."""
+        from telethon.tl.functions.contacts import ResolveUsernameRequest
+        from telethon.tl.functions.channels import JoinChannelRequest
+        from telethon.errors import UserAlreadyParticipantError
+        match = re.search(r'(?:https?://)?(?:www\.)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})/?(?:\?.*)?$', str(reference).strip())
+        if not match:
+            return await self.resolve(client, reference)
+        username = match.group(1)
+        resolved = await client(ResolveUsernameRequest(username))
+        chats = list(getattr(resolved, 'chats', ()) or ())
+        if not chats:
+            raise ValueError(f'O Telegram não retornou o grupo de origem @{username}.')
+        chat = chats[0]
+        try:
+            await client(JoinChannelRequest(chat))
+        except UserAlreadyParticipantError:
+            pass
+        return chat
 
     async def create(self, group, name, persist):
         from telethon.tl.functions.channels import CreateChannelRequest
@@ -1760,6 +1888,12 @@ class TelegramCampaignGateway:
             return user
 
         try:
+            lookup = getattr(self, 'lookup_lead_reference', None)
+            if expected and lookup:
+                cached_hash = lookup(name, expected)
+                if cached_hash:
+                    audit(f'Sessão {name}: usando hash previamente coletado nesta sessão para o lead #{expected}.')
+                    return checked(InputUser(expected, int(cached_hash)))
             if payload.get('username'):
                 username = payload['username'].strip().lstrip('@')
                 if not refresh:
@@ -1774,7 +1908,9 @@ class TelegramCampaignGateway:
                 for entity in resolved.users:
                     if entity.id == target_id:
                         return checked(entity)
-                raise LeadReferenceInvalidError('O Telegram não retornou o usuário do username informado.')
+                # If the username no longer resolves, continue with exported ID/hash
+                # and the source group instead of ending resolution prematurely.
+                audit(f'Sessão {name}: username não retornou o ID esperado; tentando hash e grupo de origem.')
             if not refresh:
                 try:
                     reference = PeerUser(expected) if expected else payload.get('phone')
@@ -1792,34 +1928,90 @@ class TelegramCampaignGateway:
                     audit(f'Sessão {name}: o hash exportado não foi aceito; consultando o grupo de origem para atualizar a referência.')
             source = payload.get('source_group_link')
             if source and expected:
-                try:
-                    audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')
-                    source_peer = await asyncio.wait_for(self.resolve(client, source), timeout=60)
-                    offset = 0
-                    seen = set()
-                    while True:
-                        page = await asyncio.wait_for(client(GetParticipantsRequest(
-                            source_peer, ChannelParticipantsSearch(''), offset, 200, 0)), timeout=60)
-                        users = list(getattr(page, 'users', ()))
-                        for entity in users:
-                            if getattr(entity, 'id', None) == expected:
-                                user = checked(entity)
-                                audit(f'Sessão {name}: referência do contato atualizada a partir do grupo de origem.')
-                                return user
-                        next_offset = offset + len(users)
-                        if not users or len(users) < 200 or next_offset <= offset or next_offset in seen:
-                            break
-                        seen.add(next_offset)
-                        offset = next_offset
-                    raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes retornados pelo grupo de origem.')
-                except (TimeoutError, LeadReferenceInvalidError, InputUserDeactivatedError):
-                    raise
-                except Exception as error:
-                    # Preserve the actual source-access error in campaign logs;
-                    # do not disguise invite/link/session failures as a bad user hash.
-                    raise LeadReferenceInvalidError(
-                        f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
-                    ) from error
+                async with self.source_locks.setdefault(source, asyncio.Lock()):
+                    try:
+                        completed_scan = self.source_scan_state.get(source)
+                        if completed_scan and completed_scan.get('complete'):
+                            raise LeadReferenceInvalidError(
+                                f'O ID #{expected} não apareceu na coleta completa do grupo de origem.')
+                        audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')
+                        current_collector = getattr(self, 'get_source_collector', lambda source: None)(source)
+                        if current_collector and current_collector != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {current_collector} está coletando os hashes do grupo de origem; esta sessão aguardará a referência compartilhada da tarefa.', 5)
+                        scan_state = self.source_scan_state.get(source)
+                        source_peer = scan_state['peer'] if scan_state and scan_state.get('session') == name else await asyncio.wait_for(
+                            self.resolve_source_group(client, source), timeout=60)
+                        register = getattr(self, 'register_source_collector', None)
+                        collector = register(source, name) if register else name
+                        if collector and collector != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {collector} está coletando os hashes do grupo de origem; esta sessão aguardará a referência compartilhada da tarefa.', 5)
+                        state = self.source_scan_state.setdefault(source, {
+                            'session': name, 'peer': source_peer, 'offset': 0,
+                            'seen': set(), 'complete': False, 'refreshed': 0,
+                        })
+                        if state['session'] != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {state["session"]} está atualizando a origem; aguardando os hashes dessa sessão.', 5)
+                        while not state['complete']:
+                            offset = state['offset']
+                            page = await asyncio.wait_for(client(GetParticipantsRequest(
+                                state['peer'], ChannelParticipantsSearch(''), offset, 200, 0)), timeout=60)
+                            users = list(getattr(page, 'users', ()))
+                            page_references = []
+                            for entity in users:
+                                access_hash = getattr(entity, 'access_hash', None)
+                                entity_id = getattr(entity, 'id', None)
+                                if entity_id and access_hash:
+                                    page_references.append((int(entity_id), access_hash))
+                                    state['refreshed'] += 1
+                                if entity_id == expected:
+                                    state['found_id'] = expected
+                            persist_many = getattr(self, 'persist_lead_references', None)
+                            if persist_many and page_references:
+                                persist_many(name, page_references)
+                            else:
+                                persist_one = getattr(self, 'persist_lead_reference', None)
+                                if persist_one:
+                                    for entity_id, access_hash in page_references:
+                                        persist_one(name, entity_id, access_hash)
+                            next_offset = offset + len(users)
+                            if not users or len(users) < 200 or next_offset <= offset or next_offset in state['seen']:
+                                state['complete'] = True
+                            else:
+                                state['seen'].add(next_offset)
+                                state['offset'] = next_offset
+                            if state.get('found_id') == expected:
+                                audit(f'Sessão {name}: coletou {state["refreshed"]} hashes da origem; cache vinculado a esta sessão.')
+                                cached_hash = lookup(name, expected) if lookup else None
+                                return checked(InputUser(expected, int(cached_hash))) if cached_hash else checked(
+                                    next(entity for entity in users if getattr(entity, 'id', None) == expected))
+                        audit(f'Sessão {name}: coletou {state["refreshed"]} hashes; ID #{expected} não está na lista da origem.')
+                        release = getattr(self, 'release_source_collector', None)
+                        if release:
+                            release(source, name)
+                        state.setdefault('absent_ids', set()).add(expected)
+                        raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes retornados pelo grupo de origem.')
+                    except (TimeoutError, LeadReferenceInvalidError, InputUserDeactivatedError, SourceLookupPendingError):
+                        raise
+                    except Exception as error:
+                        clear_collector = getattr(self, 'clear_source_collector', None)
+                        if session_auth_error(error) or frozen_account(error) or session_restriction(error):
+                            if clear_collector:
+                                clear_collector(source, name)
+                            self.source_scan_state.pop(source, None)
+                            raise
+                        if transient_request(error):
+                            raise SourceLookupPendingError(
+                                f'Consulta do grupo de origem interrompida ({type(error).__name__}: {str(error)[:180]}); a sessão coletora retomará do último bloco salvo.', 30) from error
+                        # Preserve the actual failure; the next account may become collector.
+                        if clear_collector:
+                            clear_collector(source, name)
+                        self.source_scan_state.pop(source, None)
+                        raise LeadReferenceInvalidError(
+                            f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
+                        ) from error
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
@@ -2289,6 +2481,19 @@ async def campaign_loop(store, cid, gateway):
     if isinstance(gateway, TelegramCampaignGateway):
         gateway.audit = lambda message: store.event(cid, message)
         gateway.persist_group = lambda gid, **values: store.group_update(gid, **values)
+        gateway.persist_lead_reference = lambda session_name, telegram_id, access_hash: store.update_lead_access_hash(
+            cid, session_name, telegram_id, access_hash)
+        gateway.persist_lead_references = lambda session_name, references: store.update_lead_access_hashes(
+            cid, session_name, references)
+        gateway.lookup_lead_reference = lambda session_name, telegram_id: store.lookup_lead_access_hash(
+            cid, session_name, telegram_id)
+        gateway.register_source_collector = lambda source, session_name: store.register_source_collector(
+            cid, source, session_name)
+        gateway.get_source_collector = lambda source: store.get_source_collector(cid, source)
+        gateway.clear_source_collector = lambda source, session_name: store.clear_source_collector(
+            cid, source, session_name)
+        gateway.release_source_collector = lambda source, session_name: store.release_source_collector(
+            cid, source, session_name)
     turn = 0
     warm_failures = {}
     next_confirmation_check = {}
@@ -2465,6 +2670,8 @@ async def campaign_loop(store, cid, gateway):
                             previous_reference_failures = store.reference_attempts(delivery['id'])
                             for offset in range(len(available_names)):
                                 candidate = available_names[(starting_turn + offset) % len(available_names)]
+                                if delivery['payload'].get('_reference_session') and candidate != delivery['payload']['_reference_session']:
+                                    continue
                                 if candidate in previous_reference_failures:
                                     continue
                                 # Lightweight test/custom gateways may not
