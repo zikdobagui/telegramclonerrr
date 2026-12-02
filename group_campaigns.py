@@ -1871,8 +1871,6 @@ class TelegramCampaignGateway:
         from telethon import utils
         from telethon.tl.types import InputUser, PeerUser
         from telethon.tl.functions.contacts import ResolveUsernameRequest
-        from telethon.tl.functions.channels import GetParticipantsRequest
-        from telethon.tl.types import ChannelParticipantsSearch
         from telethon.errors import UserIdInvalidError, InputUserDeactivatedError
         audit = getattr(self, 'audit', lambda message: None)
         expected = int(payload['id']) if str(payload.get('id') or '').isdigit() else None
@@ -1948,45 +1946,34 @@ class TelegramCampaignGateway:
                             raise SourceLookupPendingError(
                                 f'A sessão {collector} está coletando os hashes do grupo de origem; esta sessão aguardará a referência compartilhada da tarefa.', 5)
                         state = self.source_scan_state.setdefault(source, {
-                            'session': name, 'peer': source_peer, 'offset': 0,
-                            'seen': set(), 'complete': False, 'refreshed': 0,
+                            'session': name, 'peer': source_peer,
+                            'complete': False, 'refreshed': 0,
                         })
                         if state['session'] != name:
                             raise SourceLookupPendingError(
                                 f'A sessão {state["session"]} está atualizando a origem; aguardando os hashes dessa sessão.', 5)
-                        while not state['complete']:
-                            offset = state['offset']
-                            page = await asyncio.wait_for(client(GetParticipantsRequest(
-                                state['peer'], ChannelParticipantsSearch(''), offset, 200, 0)), timeout=60)
-                            users = list(getattr(page, 'users', ()))
-                            page_references = []
-                            for entity in users:
-                                access_hash = getattr(entity, 'access_hash', None)
-                                entity_id = getattr(entity, 'id', None)
-                                if entity_id and access_hash:
-                                    page_references.append((int(entity_id), access_hash))
-                                    state['refreshed'] += 1
-                                if entity_id == expected:
-                                    state['found_id'] = expected
-                            persist_many = getattr(self, 'persist_lead_references', None)
+                        members = await asyncio.wait_for(
+                            client.get_participants(state['peer'], limit=None), timeout=300)
+                        state['complete'] = True
+                        found = None
+                        persist_many = getattr(self, 'persist_lead_references', None)
+                        persist_one = getattr(self, 'persist_lead_reference', None)
+                        for start in range(0, len(members), 200):
+                            batch = members[start:start + 200]
+                            page_references = [(int(entity.id), entity.access_hash)
+                                               for entity in batch
+                                               if getattr(entity, 'id', None) and getattr(entity, 'access_hash', None)]
                             if persist_many and page_references:
-                                persist_many(name, page_references)
-                            else:
-                                persist_one = getattr(self, 'persist_lead_reference', None)
-                                if persist_one:
-                                    for entity_id, access_hash in page_references:
-                                        persist_one(name, entity_id, access_hash)
-                            next_offset = offset + len(users)
-                            if not users or len(users) < 200 or next_offset <= offset or next_offset in state['seen']:
-                                state['complete'] = True
-                            else:
-                                state['seen'].add(next_offset)
-                                state['offset'] = next_offset
-                            if state.get('found_id') == expected:
-                                audit(f'Sessão {name}: coletou {state["refreshed"]} hashes da origem; cache vinculado a esta sessão.')
-                                cached_hash = lookup(name, expected) if lookup else None
-                                return checked(InputUser(expected, int(cached_hash))) if cached_hash else checked(
-                                    next(entity for entity in users if getattr(entity, 'id', None) == expected))
+                                state['refreshed'] += persist_many(name, page_references) or 0
+                            elif persist_one:
+                                for entity_id, access_hash in page_references:
+                                    state['refreshed'] += bool(persist_one(name, entity_id, access_hash))
+                            found = found or next((entity for entity in batch
+                                                  if getattr(entity, 'id', None) == expected), None)
+                        if found:
+                            audit(f'Sessão {name}: coletou {state["refreshed"]} hashes da lista completa da origem; cache vinculado a esta sessão.')
+                            cached_hash = lookup(name, expected) if lookup else None
+                            return checked(InputUser(expected, int(cached_hash))) if cached_hash else checked(found)
                         audit(f'Sessão {name}: coletou {state["refreshed"]} hashes; ID #{expected} não está na lista da origem.')
                         release = getattr(self, 'release_source_collector', None)
                         if release:

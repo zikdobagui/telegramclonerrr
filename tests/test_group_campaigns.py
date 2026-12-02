@@ -153,20 +153,28 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lead_resolution_joins_source_group_to_refresh_exported_hash(self):
         from telethon.tl.types import InputUser, User
-        gateway = TelegramCampaignGateway({}, {}, ())
-        client = AsyncMock()
-        client.get_input_entity.side_effect = ValueError('not cached')
-        client.get_entity.side_effect = ValueError('hash rejected')
-        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
-        client.return_value = SimpleNamespace(users=[User(id=123, access_hash=789)], count=1)
-        user = await gateway.resolve_lead(client, 'one', {
-            'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
-        })
-        self.assertEqual((user.user_id, user.access_hash), (123, 789))
-        client.get_input_entity.assert_awaited_once()
-        client.get_entity.assert_awaited_once_with(InputUser(123, 456))
-        gateway.resolve_source_group.assert_awaited_once_with(client, 'https://t.me/source')
-        self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'source refresh', 'count': 1}, ['one'])
+            store.import_leads('source.json', json.dumps({'source_group_link': 'https://t.me/source', 'members': [
+                {'id': 123, 'access_hash': 456}, {'id': 124, 'access_hash': 457}]}).encode(), cid=cid)
+            gateway = TelegramCampaignGateway({}, {}, ())
+            gateway.persist_lead_references = lambda name, refs: store.update_lead_access_hashes(cid, name, refs)
+            gateway.lookup_lead_reference = lambda name, uid: store.lookup_lead_access_hash(cid, name, uid)
+            gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+            client = AsyncMock()
+            client.get_input_entity.side_effect = ValueError('not cached')
+            client.get_entity.side_effect = ValueError('hash rejected')
+            client.get_participants.return_value = [User(id=123, access_hash=789), User(id=124, access_hash=790)]
+            user = await gateway.resolve_lead(client, 'one', {
+                'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
+            })
+            self.assertEqual((user.user_id, user.access_hash), (123, 789))
+            self.assertEqual(store.lookup_lead_access_hash(cid, 'one', 124), '790')
+            client.get_input_entity.assert_awaited_once()
+            client.get_entity.assert_awaited_once_with(InputUser(123, 456))
+            gateway.resolve_source_group.assert_awaited_once_with(client, 'https://t.me/source')
+            client.get_participants.assert_awaited_once_with('source-peer', limit=None)
 
     async def test_source_group_failure_is_reported_instead_of_misleading_hash_error(self):
         from telethon.tl.types import InputUser
