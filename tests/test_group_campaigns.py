@@ -18,6 +18,19 @@ from group_campaigns import (CampaignStore, TelegramCampaignGateway, admin_repai
 
 
 class InviteResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_username_resolution_falls_back_to_telegram_when_account_cache_misses(self):
+        from telethon.tl.types import User, PeerUser
+        gateway = TelegramCampaignGateway({}, {}, ())
+        client = AsyncMock(return_value=SimpleNamespace(
+            users=[User(id=123, access_hash=789)], peer=PeerUser(123)))
+        client.get_input_entity.side_effect = ValueError('entity not cached')
+
+        user = await gateway.resolve_lead(client, 'account-1', {
+            'id': 123, 'username': '@example_user'})
+
+        self.assertEqual((user.user_id, user.access_hash), (123, 789))
+        self.assertEqual(type(client.await_args.args[0]).__name__, 'ResolveUsernameRequest')
+
     async def test_unknown_delivery_without_resolved_identity_stays_unconfirmed(self):
         gateway = TelegramCampaignGateway({}, {}, ())
         self.assertIsNone(await gateway.check_delivery(

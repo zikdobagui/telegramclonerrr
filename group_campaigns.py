@@ -1264,7 +1264,9 @@ class CampaignStore:
             conn.execute('UPDATE deliveries SET status=?,error=? WHERE id=?',
                          ('unresolved' if exhausted else 'retry', str(error)[:1000], did))
             delivery = conn.execute('SELECT campaign_id,lead_id FROM deliveries WHERE id=?', (did,)).fetchone()
-            message = f'não resolvido após {len(attempted)} de {session_limit} contas selecionadas. Contato preservado; todas as contas disponíveis foram tentadas.' if exhausted else f'referência indisponível nesta sessão; {len(attempted)}/{session_limit} contas tentadas. Outra sessão poderá tentar; contato preservado'
+            detail = ' '.join(str(error).split())[:180]
+            message = (f'referência não resolvida após {len(attempted)} de {session_limit} contas; contato preservado. Último motivo: {detail}'
+                       if exhausted else f'referência indisponível nesta sessão ({detail}); {len(attempted)}/{session_limit} contas tentadas. Outra sessão poderá tentar; contato preservado')
             conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
                          (delivery['campaign_id'], f"Lead #{delivery['lead_id']} · sessão {name}: {message}.", time.time()))
         return exhausted
@@ -1777,14 +1779,20 @@ class TelegramCampaignGateway:
 
         try:
             if payload.get('username'):
-                if refresh:
+                username = payload['username'].strip().lstrip('@')
+                if not refresh:
+                    try:
+                        return checked(await asyncio.wait_for(client.get_input_entity(username), timeout=30))
+                    except (ValueError, TypeError, UserIdInvalidError):
+                        audit(f'Sessão {name}: username ausente no cache local; consultando o Telegram diretamente.')
+                else:
                     audit(f'Sessão {name}: atualizando o username diretamente no Telegram, sem reutilizar a referência rejeitada.')
-                    resolved = await asyncio.wait_for(client(ResolveUsernameRequest(payload['username'].lstrip('@'))), timeout=30)
-                    for entity in resolved.users:
-                        if entity.id == resolved.peer.user_id:
-                            return checked(entity)
-                    raise LeadReferenceInvalidError('O Telegram não retornou o usuário solicitado.')
-                return checked(await asyncio.wait_for(client.get_input_entity(payload['username']), timeout=30))
+                resolved = await asyncio.wait_for(client(ResolveUsernameRequest(username)), timeout=30)
+                target_id = expected or getattr(getattr(resolved, 'peer', None), 'user_id', None)
+                for entity in resolved.users:
+                    if entity.id == target_id:
+                        return checked(entity)
+                raise LeadReferenceInvalidError('O Telegram não retornou o usuário do username informado.')
             if not refresh:
                 try:
                     reference = PeerUser(expected) if expected else payload.get('phone')
