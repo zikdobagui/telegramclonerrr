@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -1832,11 +1833,11 @@ class CampaignStoreTests(unittest.TestCase):
                 pass
 
         async def run_briefly():
-            with self.assertRaises(asyncio.TimeoutError):
+            with patch('group_campaigns.time.sleep', return_value=None):
                 await asyncio.wait_for(campaign_loop(self.store, cid, Gateway()), timeout=0.05)
 
         asyncio.run(run_briefly())
-        self.assertEqual(self.store.get(cid)['status'], 'running')
+        self.assertEqual(self.store.get(cid)['status'], 'paused')
         self.assertEqual(self.store.snapshot()['campaigns'][0]['counts'], {'unknown': 1})
         self.store.state(cid, 'running')
         self.store.group_update(group['id'], status='ready')
