@@ -176,6 +176,45 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             gateway.resolve_source_group.assert_awaited_once_with(client, 'https://t.me/source')
             client.get_participants.assert_awaited_once_with('source-peer', limit=None)
 
+    async def test_missing_exported_user_falls_back_to_source_after_key_error(self):
+        from telethon.tl.types import User
+        gateway = TelegramCampaignGateway({}, {}, ())
+        client = AsyncMock()
+        client.get_input_entity.side_effect = KeyError(123)
+        client.get_entity.side_effect = KeyError(123)
+        client.get_participants.return_value = [User(id=123, access_hash=789)]
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+        user = await gateway.resolve_lead(client, 'one', {
+            'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'})
+        self.assertEqual((user.user_id, user.access_hash), (123, 789))
+        gateway.resolve_source_group.assert_awaited_once()
+
+    async def test_refresh_rescans_completed_source_for_rejected_hash(self):
+        from telethon.tl.types import User
+        gateway = TelegramCampaignGateway({}, {}, ())
+        source = 'https://t.me/source'
+        gateway.source_scan_state[source] = {
+            'session': 'one', 'peer': 'source-peer', 'complete': True, 'refreshed': 0}
+        gateway.lookup_lead_reference = lambda name, uid: None
+        client = AsyncMock()
+        client.get_participants.return_value = [User(id=123, access_hash=789)]
+        user = await gateway.resolve_lead(client, 'one', {
+            'id': 123, 'source_group_link': source}, refresh=True)
+        self.assertEqual(user.access_hash, 789)
+        client.get_participants.assert_awaited_once_with('source-peer', limit=None)
+
+    async def test_refresh_does_not_reuse_rejected_session_reference(self):
+        from telethon.tl.types import User, PeerUser
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.lookup_lead_reference = lambda name, uid: '456'
+        client = AsyncMock(return_value=SimpleNamespace(
+            users=[User(id=123, access_hash=789)], peer=PeerUser(123)))
+        user = await gateway.resolve_lead(client, 'one', {
+            'id': 123, 'username': 'example'}, refresh=True)
+        self.assertEqual(user.access_hash, 789)
+        client.assert_awaited_once()
+        client.get_input_entity.assert_not_awaited()
+
     async def test_source_group_failure_is_reported_instead_of_misleading_hash_error(self):
         from telethon.tl.types import InputUser
         from group_campaigns import LeadReferenceInvalidError

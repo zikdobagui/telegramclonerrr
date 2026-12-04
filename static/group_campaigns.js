@@ -174,7 +174,7 @@
         if (/adicionado|sucesso|iniciado|confirmad/.test(text)) return 'success';
         return 'info';
     }
-    function renderHistory(events, filter = {}) {
+    function renderHistory(events = [], filter = {}) {
         const tones = {success:'Sucesso', warning:'Atenção', waiting:'Espera', info:'Etapa'};
         const query = String(filter.query || '').toLocaleLowerCase('pt-BR');
         const shown = events.filter(event => (!filter.tone || eventTone(event.message) === filter.tone) && String(event.message).toLocaleLowerCase('pt-BR').includes(query));
@@ -190,7 +190,21 @@
             .replace(/Todas as sessões desta tarefa estão indisponíveis\..*?(?=\s(?:[^|]+: indisponível até|[^|]+: não carregada)|$)/, 'Todas as sessões selecionadas estão em espera ou indisponíveis. A tarefa vai retomar quando alguma puder ser usada.')
             .replace(/\s+\|\s+[^|]+: (?:indisponível até|não carregada ou inválida).*/g, '');
         const dateOptions = {timeZone:'America/Sao_Paulo', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false};
-        return `<div class="gc-log-list" role="log" aria-label="Eventos da tarefa">${shown.map(event => `<article class="gc-log ${eventTone(event.message)}"><time datetime="${esc(new Date(event.created * 1000).toISOString())}" title="Horário de Brasília">${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT</time><span class="gc-log-level">${tones[eventTone(event.message)]}</span><p>${esc(readable(event.message))}</p></article>`).join('')}</div>`;
+        const counts = shown.reduce((counts, event) => {
+            const tone = eventTone(event.message);
+            counts[tone] = (counts[tone] || 0) + 1;
+            return counts;
+        }, {});
+        const summary = `<div class="gc-log-stats" aria-label="Resumo da atividade filtrada">${Object.entries(tones).map(([tone, label]) => `<span class="${tone}"><strong>${counts[tone] || 0}</strong> ${label}</span>`).join('')}<small>${shown.length} registros exibidos</small></div>`;
+        return summary + `<div class="gc-log-list" role="log" aria-label="Eventos da tarefa">${shown.map(event => {
+            const raw = String(event.message || '');
+            const reference = /referência indisponível nesta sessão/.test(raw);
+            const attempts = raw.match(/(\d+)\/(\d+) sessões tentadas/);
+            const title = reference ? 'Referência do contato indisponível nesta conta' : readable(raw);
+            const context = reference ? raw.split('referência indisponível')[0].replace(/[ ·:–-]+$/, '') : '';
+            const note = reference ? `${attempts ? `Contas tentadas: ${attempts[1]} de ${attempts[2]}. ` : ''}Contato preservado para a próxima tentativa.` : '';
+            return `<article class="gc-log ${eventTone(raw)}"><div class="gc-log-meta"><span class="gc-log-level">${tones[eventTone(raw)]}</span><time datetime="${esc(new Date(event.created * 1000).toISOString())}" title="Horário de Brasília">${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT</time></div><div class="gc-log-body">${context ? `<span class="gc-log-context">${esc(context)}</span>` : ''}<p>${esc(title)}</p>${note ? `<span class="gc-log-note">${esc(note)}</span>` : ''}${reference || title !== raw ? `<details class="gc-log-detail"><summary>Detalhes técnicos</summary><pre>${esc(raw)}</pre></details>` : ''}</div></article>`;
+        }).join('')}</div>`;
     }
     function reveal(id) {
         const target = el(id);

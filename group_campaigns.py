@@ -1887,7 +1887,7 @@ class TelegramCampaignGateway:
 
         try:
             lookup = getattr(self, 'lookup_lead_reference', None)
-            if expected and lookup:
+            if expected and lookup and not refresh:
                 cached_hash = lookup(name, expected)
                 if cached_hash:
                     audit(f'Sessão {name}: usando hash previamente coletado nesta sessão para o lead #{expected}.')
@@ -1897,7 +1897,7 @@ class TelegramCampaignGateway:
                 if not refresh:
                     try:
                         return checked(await asyncio.wait_for(client.get_input_entity(username), timeout=30))
-                    except (ValueError, TypeError, UserIdInvalidError):
+                    except (ValueError, TypeError, KeyError, UserIdInvalidError):
                         audit(f'Sessão {name}: username ausente no cache local; consultando o Telegram diretamente.')
                 else:
                     audit(f'Sessão {name}: atualizando o username diretamente no Telegram, sem reutilizar a referência rejeitada.')
@@ -1914,7 +1914,7 @@ class TelegramCampaignGateway:
                     reference = PeerUser(expected) if expected else payload.get('phone')
                     if reference:
                         return checked(await asyncio.wait_for(client.get_input_entity(reference), timeout=30))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, KeyError, UserIdInvalidError):
                     pass
             if not refresh and expected and payload.get('access_hash'):
                 # Ask Telegram to validate the exported reference before inviting.
@@ -1922,14 +1922,14 @@ class TelegramCampaignGateway:
                 try:
                     entity = await asyncio.wait_for(client.get_entity(InputUser(expected, int(payload['access_hash']))), timeout=30)
                     return checked(entity)
-                except (ValueError, TypeError, UserIdInvalidError):
+                except (ValueError, TypeError, KeyError, UserIdInvalidError):
                     audit(f'Sessão {name}: o hash exportado não foi aceito; consultando o grupo de origem para atualizar a referência.')
             source = payload.get('source_group_link')
             if source and expected:
                 async with self.source_locks.setdefault(source, asyncio.Lock()):
                     try:
                         completed_scan = self.source_scan_state.get(source)
-                        if completed_scan and completed_scan.get('complete'):
+                        if completed_scan and completed_scan.get('complete') and not (refresh and completed_scan.get('session') == name):
                             raise LeadReferenceInvalidError(
                                 f'O ID #{expected} não apareceu na coleta completa do grupo de origem.')
                         audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')

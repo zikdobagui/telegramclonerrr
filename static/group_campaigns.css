@@ -399,3 +399,27 @@ body #comingSoon.gc-workspace .gc-task-row .gc-timing {font-size:11px;}
 /* Access and operation failures are review states, not proof of group deletion. */
 body #comingSoon.gc-workspace .gc-group.gc-group-review {border-color:rgba(251,191,36,.45)!important;background:rgba(251,191,36,.04)!important;}
 body #comingSoon.gc-workspace .gc-group-review .gc-group-error-message {color:#fcd34d;}
+
+/* Activity feed: readable messages with optional diagnostic details. */
+body #comingSoon.gc-workspace .gc-task .gc-log-list {padding:10px;gap:8px;background:rgba(9,14,23,.55);max-height:480px;scrollbar-width:thin;}
+body #comingSoon.gc-workspace .gc-task .gc-log {grid-template-columns:170px minmax(0,1fr);align-items:start;gap:16px;padding:14px 16px;border:1px solid rgba(148,163,184,.12);border-left:3px solid #818cf8;border-radius:10px;background:rgba(148,163,184,.035);}
+body #comingSoon.gc-workspace .gc-task .gc-log.warning {border-left-color:#fbbf24;background:rgba(251,191,36,.035);}
+body #comingSoon.gc-workspace .gc-task .gc-log.success {border-left-color:#34d399;}
+body #comingSoon.gc-workspace .gc-task .gc-log.waiting {border-left-color:#38bdf8;}
+#comingSoon .gc-log-meta {display:flex;flex-direction:column;align-items:flex-start;gap:8px;}
+#comingSoon .gc-log-meta .gc-log-level {padding:4px 8px;border-radius:6px;background:rgba(148,163,184,.08);}
+body #comingSoon.gc-workspace .gc-task .gc-log p {font-family:inherit;font-size:13px;line-height:1.6;white-space:normal;}
+#comingSoon .gc-log-body {min-width:0;}
+#comingSoon .gc-log-context {display:block;font-size:11px;color:#94a3b8;margin-bottom:5px;overflow-wrap:anywhere;}
+#comingSoon .gc-log-note {display:block;color:#94a3b8;font-size:12px;line-height:1.6;margin-top:5px;}
+#comingSoon .gc-log-detail {margin-top:8px;}
+#comingSoon .gc-log-detail summary {font-size:11px;color:#94a3b8;cursor:pointer;}
+#comingSoon .gc-log-detail pre {margin:8px 0 0;padding:10px;border-radius:6px;background:rgba(0,0,0,.2);white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px;line-height:1.6;color:#94a3b8;}
+#comingSoon .gc-log-stats {display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 0;}
+#comingSoon .gc-log-stats span {padding:6px 10px;border:1px solid rgba(148,163,184,.15);border-radius:7px;font-size:11px;}
+#comingSoon .gc-log-stats strong {font-variant-numeric:tabular-nums;margin-right:4px;}
+#comingSoon .gc-log-stats .success {color:#34d399;}
+#comingSoon .gc-log-stats .warning {color:#fbbf24;}
+#comingSoon .gc-log-stats .waiting {color:#38bdf8;}
+#comingSoon .gc-log-stats small {margin-left:auto;color:#94a3b8;}
+@media(max-width:680px) {body #comingSoon.gc-workspace .gc-task .gc-log {grid-template-columns:1fr;gap:10px;padding:12px;}#comingSoon .gc-log-meta {flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;}#comingSoon .gc-log-stats small {width:100%;margin-left:0;}}
