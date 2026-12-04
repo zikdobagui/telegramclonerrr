@@ -18,6 +18,17 @@ from group_campaigns import (CampaignStore, TelegramCampaignGateway, admin_repai
 
 
 class InviteResultTests(unittest.IsolatedAsyncioTestCase):
+    def _use_source_members(self, gateway, client):
+        async def page(client, peer, offset):
+            if offset:
+                return [], 0
+            members = await client.get_participants(peer, limit=None)
+            return members, len(members)
+        gateway.source_page = AsyncMock(side_effect=page)
+        interval = patch('group_campaigns.SOURCE_PAGE_INTERVAL', 0)
+        interval.start()
+        self.addCleanup(interval.stop)
+
     async def test_username_resolution_falls_back_to_telegram_when_account_cache_misses(self):
         from telethon.tl.types import User, PeerUser
         gateway = TelegramCampaignGateway({}, {}, ())
@@ -166,6 +177,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             client.get_input_entity.side_effect = ValueError('not cached')
             client.get_entity.side_effect = ValueError('hash rejected')
             client.get_participants.return_value = [User(id=123, access_hash=789), User(id=124, access_hash=790)]
+            self._use_source_members(gateway, client)
             user = await gateway.resolve_lead(client, 'one', {
                 'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'
             })
@@ -210,6 +222,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
                 client = AsyncMock()
                 client.get_participants.return_value = [
                     User(id=123, access_hash=-789), User(id=124, access_hash=790)]
+                self._use_source_members(gateway, client)
                 gateway.client = AsyncMock(return_value=client)
                 gateway.peer = AsyncMock(return_value=(client, 'destination'))
                 gateway.member_count = AsyncMock(return_value=0)
@@ -238,6 +251,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([(user.user_id, user.access_hash) for user in invitations], [(123, -789)])
                 self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 1, 'retry': 1})
                 self.assertEqual(store.get_source_collector(cid, 'https://t.me/source'), 'collector')
+                self.assertEqual(store.source_scan_progress(cid, 'https://t.me/source', 'collector')['complete'], 1)
                 client.get_participants.assert_awaited_once_with('source-peer', limit=None)
                 self.assertTrue(any('coleta da origem concluída' in event['message']
                                     for event in store.snapshot()['campaigns'][0]['events']))
@@ -247,6 +261,105 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             pool.thread.join(2)
             pool.loop.close()
 
+    async def test_flood_wait_preserves_pages_and_resumes_after_restart_at_saved_offset(self):
+        from telethon.errors import FloodWaitError
+        from telethon.tl.types import User
+        from group_campaigns import SourceLookupPendingError
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Resumable source', 'count': 1}, ['one'])
+            source = 'https://t.me/source'
+            store.import_leads('source.json', json.dumps({'source_group_link': source,
+                'members': [{'id': 123}, {'id': 124}, {'id': 125}]}).encode(), cid=cid)
+
+            def gateway():
+                instance = TelegramCampaignGateway({}, {}, ())
+                instance.resolve_source_group = AsyncMock(return_value='source-peer')
+                instance.register_source_collector = lambda source, name: store.register_source_collector(cid, source, name)
+                instance.get_source_collector = lambda source: store.get_source_collector(cid, source)
+                instance.clear_source_collector = lambda source, name: store.clear_source_collector(cid, source, name)
+                instance.persist_lead_references = lambda name, refs: store.update_lead_access_hashes(cid, name, refs)
+                instance.lookup_lead_reference = lambda name, uid: store.lookup_lead_access_hash(cid, name, uid)
+                instance.load_source_scan_progress = lambda source, name: store.source_scan_progress(cid, source, name)
+                instance.save_source_scan_progress = lambda source, name, state: store.save_source_scan_progress(cid, source, name, state)
+                return instance
+
+            offsets = []
+            async def request(request):
+                offsets.append(request.offset)
+                self.assertEqual(request.limit, 200)
+                if request.offset == 0:
+                    return SimpleNamespace(users=[User(id=123, access_hash=-789), User(id=124, access_hash=790)],
+                                           participants=[object()] * 200)
+                raise FloodWaitError(None, capture=27)
+
+            first = gateway()
+            client = AsyncMock(side_effect=request)
+            payload = {'id': 123, 'source_group_link': source}
+            with patch('group_campaigns.time.time', return_value=1000), patch('group_campaigns.SOURCE_PAGE_INTERVAL', 0):
+                with self.assertRaises(SourceLookupPendingError) as pending:
+                    await first.resolve_lead(client, 'one', payload)
+            self.assertEqual(pending.exception.retry_after, 29)
+            self.assertEqual(offsets, [0, 200])
+            self.assertEqual(store.lookup_lead_access_hash(cid, 'one', 123), '-789')
+            self.assertEqual(store.lookup_lead_access_hash(cid, 'one', 124), '790')
+            self.assertEqual(store.get_source_collector(cid, source), 'one')
+            progress = store.source_scan_progress(cid, source, 'one')
+            self.assertEqual((progress['offset'], progress['refreshed'], progress['complete']), (200, 2, 0))
+
+            # A fresh gateway must consult persisted cooldown before any Telegram request.
+            restarted = gateway()
+            with patch('group_campaigns.time.time', return_value=1028):
+                with self.assertRaises(SourceLookupPendingError):
+                    await restarted.resolve_lead(client, 'one', payload)
+            restarted.resolve_source_group.assert_not_awaited()
+            self.assertEqual(offsets, [0, 200])
+
+            async def remaining(request):
+                offsets.append(request.offset)
+                if request.offset == 200:
+                    return SimpleNamespace(users=[User(id=125, access_hash=-791)], participants=[object()])
+                self.assertEqual(request.offset, 201)
+                return SimpleNamespace(users=[], participants=[])
+
+            client.side_effect = remaining
+            with patch('group_campaigns.time.time', return_value=1030), patch('group_campaigns.SOURCE_PAGE_INTERVAL', 0):
+                user = await restarted.resolve_lead(client, 'one', payload)
+            self.assertEqual((user.user_id, user.access_hash), (123, -789))
+            self.assertEqual(offsets, [0, 200, 200, 201])
+            self.assertEqual(store.lookup_lead_access_hash(cid, 'one', 125), '-791')
+            self.assertEqual(store.source_scan_progress(cid, source, 'one')['complete'], 1)
+
+    async def test_prepare_sources_rechecks_session_wait_before_next_source(self):
+        from telethon.errors import FloodWaitError
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Shared wait', 'count': 1}, ['one'])
+            store.state(cid, 'running')
+            store.import_leads('leads.json', json.dumps([
+                {'id': 123, 'source_group_link': 'https://t.me/first'},
+                {'id': 124, 'source_group_link': 'https://t.me/second'}]).encode(), cid=cid)
+            gateway = TelegramCampaignGateway({}, {}, ())
+            gateway.client = AsyncMock(return_value=AsyncMock(side_effect=FloodWaitError(None, capture=27)))
+            gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+            gateway.register_source_collector = lambda source, name: store.register_source_collector(cid, source, name)
+            gateway.get_source_collector = lambda source: store.get_source_collector(cid, source)
+            self.assertFalse(await gateway.prepare_sources(store, cid, ['one']))
+            gateway.resolve_source_group.assert_awaited_once()
+            gateway.client.assert_awaited_once()
+            events = store.snapshot()['campaigns'][0]['events']
+            self.assertTrue(any('aguardando liberação do Telegram' in event['message'] for event in events))
+            self.assertFalse(any('coleta da origem não concluída' in event['message'] for event in events))
+
+    async def test_source_access_error_is_not_rewrapped_as_a_hash_error(self):
+        from group_campaigns import LeadReferenceInvalidError
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.resolve_source_group = AsyncMock(side_effect=ValueError('origem inacessível'))
+        with self.assertRaises(LeadReferenceInvalidError) as error:
+            await gateway.resolve_lead(AsyncMock(), 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
+        self.assertEqual(str(error.exception).count('origem inacessível'), 1)
+        self.assertNotIn('ID/access_hash', str(error.exception))
+
     async def test_source_scan_reuses_all_members_without_scanning_per_contact(self):
         from telethon.tl.types import User
         gateway = TelegramCampaignGateway({}, {}, ())
@@ -254,6 +367,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         client.get_participants.return_value = [
             User(id=123, access_hash=-789), User(id=124, access_hash=790)]
+        self._use_source_members(gateway, client)
         first = await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
         second = await gateway.resolve_lead(client, 'one', {'id': 124, 'source_group_link': 'https://t.me/source'})
         self.assertEqual((first.access_hash, second.access_hash), (-789, 790))
@@ -270,6 +384,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         client.get_participants.return_value = [User(id=123, access_hash=456, min=True),
             User(id=124, access_hash=-789), User(id=125, access_hash=987, deleted=True)]
+        self._use_source_members(gateway, client)
         with self.assertRaises(LeadReferenceInvalidError):
             await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
         self.assertEqual(saved, [(124, -789)])
@@ -281,6 +396,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client.get_input_entity.side_effect = KeyError(123)
         client.get_entity.side_effect = KeyError(123)
         client.get_participants.return_value = [User(id=123, access_hash=789)]
+        self._use_source_members(gateway, client)
         gateway.resolve_source_group = AsyncMock(return_value='source-peer')
         user = await gateway.resolve_lead(client, 'one', {
             'id': 123, 'access_hash': 456, 'source_group_link': 'https://t.me/source'})
@@ -296,6 +412,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         gateway.lookup_lead_reference = lambda name, uid: None
         client = AsyncMock()
         client.get_participants.return_value = [User(id=123, access_hash=789)]
+        self._use_source_members(gateway, client)
         user = await gateway.resolve_lead(client, 'one', {
             'id': 123, 'source_group_link': source}, refresh=True)
         self.assertEqual(user.access_hash, 789)
