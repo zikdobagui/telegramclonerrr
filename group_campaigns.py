@@ -470,6 +470,11 @@ class CampaignStore:
                     offset INTEGER NOT NULL DEFAULT 0, refreshed INTEGER NOT NULL DEFAULT 0,
                     retry_at REAL NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(campaign_id,source_link,session_name));
+                CREATE TABLE IF NOT EXISTS delivery_reference_waits (
+                    delivery_id INTEGER PRIMARY KEY REFERENCES deliveries(id) ON DELETE CASCADE,
+                    retry_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS campaign_reference_session
+                    ON campaign_lead_references(campaign_id,session_name,lead_id);
                 CREATE TABLE IF NOT EXISTS campaign_leads (
                     campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
                     lead_id INTEGER NOT NULL REFERENCES leads(id),
@@ -1225,12 +1230,27 @@ class CampaignStore:
             conn.execute('INSERT OR IGNORE INTO claim_selected SELECT COALESCE(l.canonical_id,l.id) FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id WHERE cl.campaign_id=?', (cid,))
             conn.execute('CREATE TEMP TABLE claim_excluded(id INTEGER PRIMARY KEY)')
             conn.execute('INSERT OR IGNORE INTO claim_excluded SELECT COALESCE(l.canonical_id,l.id) FROM campaign_lead_exclusions e JOIN leads l ON l.id=e.lead_id WHERE e.campaign_id=?', (cid,))
+            conn.execute('CREATE TEMP TABLE claim_used(id INTEGER PRIMARY KEY)')
+            conn.execute('INSERT OR IGNORE INTO claim_used SELECT COALESCE(l.canonical_id,l.id) FROM deliveries d JOIN leads l ON l.id=d.lead_id WHERE d.campaign_id=? AND d.scope=?', (cid, scope))
+            conn.execute('CREATE TEMP TABLE claim_ready(id INTEGER PRIMARY KEY)')
+            conn.execute('INSERT OR IGNORE INTO claim_ready SELECT lead_id FROM campaign_lead_references WHERE campaign_id=? AND (? IS NULL OR session_name=?)',
+                         (cid, session_name, session_name))
+            fresh_ready = conn.execute("""
+                SELECT l.* FROM claim_ready ready CROSS JOIN claim_selected selected ON selected.id=ready.id
+                JOIN leads l ON l.id=ready.id LEFT JOIN claim_excluded excluded ON excluded.id=l.id
+                LEFT JOIN claim_used used ON used.id=l.id
+                WHERE excluded.id IS NULL AND used.id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
+                ORDER BY l.id LIMIT 1
+            """).fetchone()
             retry = conn.execute("""
                 SELECT d.id,d.lead_id,l.payload FROM deliveries d JOIN leads l ON l.id=d.lead_id
                 JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
                 LEFT JOIN claim_excluded excluded ON excluded.id=COALESCE(l.canonical_id,l.id)
                 WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND excluded.id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
+                AND NOT EXISTS (SELECT 1 FROM delivery_reference_waits wait WHERE wait.delivery_id=d.id AND wait.retry_at>?)
+                AND (?=0 OR EXISTS (SELECT 1 FROM claim_ready ready WHERE ready.id=COALESCE(l.canonical_id,l.id)))
                 AND (d.status='retry' OR EXISTS (
                     SELECT 1 FROM delivery_reference_failures attempted
                     WHERE attempted.delivery_id=d.id
@@ -1238,7 +1258,7 @@ class CampaignStore:
                 AND (SELECT count(*) FROM delivery_reference_failures f WHERE f.delivery_id=d.id) < ?
                 AND NOT EXISTS (SELECT 1 FROM delivery_reference_failures f
                                 WHERE f.delivery_id=d.id AND f.session_name=?)
-                ORDER BY d.id LIMIT 1""", (cid, scope, session_limit, session_name or '')).fetchone()
+                ORDER BY d.id LIMIT 1""", (cid, scope, time.time(), int(fresh_ready is not None), session_limit, session_name or '')).fetchone()
             if retry:
                 conn.execute("UPDATE deliveries SET status='sending',error='',day=?,session_name=?,resolved_hash=NULL,group_id=?,slot=? WHERE id=?", (day, session_name, gid, group['slot'], retry['id']))
                 payload = json.loads(retry['payload'])
@@ -1248,9 +1268,7 @@ class CampaignStore:
                     payload['access_hash'] = reference['access_hash']
                     payload['_reference_session'] = reference['session_name']
                 return result({'id': retry['id'], 'lead_id': retry['lead_id'], 'payload': payload})
-            conn.execute('CREATE TEMP TABLE claim_used(id INTEGER PRIMARY KEY)')
-            conn.execute('INSERT OR IGNORE INTO claim_used SELECT COALESCE(l.canonical_id,l.id) FROM deliveries d JOIN leads l ON l.id=d.lead_id WHERE d.campaign_id=? AND d.scope=?', (cid, scope))
-            lead = conn.execute("""SELECT l.* FROM claim_selected selected JOIN leads l ON l.id=selected.id
+            lead = fresh_ready or conn.execute("""SELECT l.* FROM claim_selected selected JOIN leads l ON l.id=selected.id
               LEFT JOIN claim_used used ON used.id=l.id LEFT JOIN claim_excluded excluded ON excluded.id=l.id
               WHERE l.canonical_id IS NULL AND used.id IS NULL AND excluded.id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
@@ -1309,6 +1327,14 @@ class CampaignStore:
                 reason = 'nenhum contato foi importado para esta tarefa' if not imported else (
                     f'{availability}; base da tarefa: {imported} {noun}{removed}; '
                     f'histórico {history_scope}: {summary}{confirmation}')
+                waiting = conn.execute('''SELECT count(*) AS total, min(wait.retry_at) AS next_retry
+                                          FROM delivery_reference_waits wait JOIN deliveries d ON d.id=wait.delivery_id
+                                          JOIN leads l ON l.id=d.lead_id JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
+                                          WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND wait.retry_at>?''',
+                                       (cid, scope, time.time())).fetchone()
+                if waiting['total']:
+                    until = datetime.fromtimestamp(waiting['next_retry'], BRASILIA_TIMEZONE).strftime('%d/%m/%Y %H:%M:%S')
+                    reason += f'. {waiting["total"]} contato(s) aguardando atualização dos dados; próxima retomada a partir de {until} BRT'
                 return result(None, reason)
             did = conn.execute("INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status,session_name) VALUES(?,?,?,?,?,?,'sending',?)", (cid, gid, group['slot'], lead['id'], scope, day, session_name)).lastrowid
             payload = json.loads(lead['payload'])
@@ -1345,7 +1371,16 @@ class CampaignStore:
                     references_to_store.append((cid, canonical[0], session_name, access_hash, now))
             if not references_to_store:
                 return 0
+            changed_ids = set()
+            for campaign_id, lead_id, account, access_hash, updated in references_to_store:
+                previous = conn.execute('SELECT access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND session_name=?',
+                                        (campaign_id, lead_id, account)).fetchone()
+                if previous is None or previous[0] != access_hash:
+                    changed_ids.add(lead_id)
             conn.executemany('INSERT OR REPLACE INTO campaign_lead_references VALUES(?,?,?,?,?)', references_to_store)
+            if not changed_ids:
+                return len(references_to_store)
+            lead_ids = changed_ids
             placeholders = ','.join('?' * len(lead_ids))
             params = (cid, *lead_ids)
             recoverable = [row[0] for row in conn.execute(f"""
@@ -1360,7 +1395,8 @@ class CampaignStore:
             """, params)]
             if recoverable:
                 delivery_slots = ','.join('?' * len(recoverable))
-                conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN ({delivery_slots})", recoverable)
+                conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN ({delivery_slots}) AND session_name=?", (*recoverable, session_name))
+                conn.execute(f"DELETE FROM delivery_reference_waits WHERE delivery_id IN ({delivery_slots})", recoverable)
                 conn.execute(f"UPDATE deliveries SET status='retry',error='Hash atualizado pela sessão de origem.' WHERE id IN ({delivery_slots})", recoverable)
             conn.execute(f"DELETE FROM campaign_lead_exclusions WHERE campaign_id=? AND lead_id IN ({placeholders}) AND reason='LeadReferenceExhausted'", params)
         return len(references_to_store)
@@ -1438,6 +1474,12 @@ class CampaignStore:
             row = conn.execute('SELECT access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND session_name=?',
                                (cid, lead[0], session_name)).fetchone()
             return row['access_hash'] if row else None
+
+    def defer_reference(self, did, message, seconds=30):
+        with self.db() as conn:
+            conn.execute("UPDATE deliveries SET status='retry',error=? WHERE id=?", (str(message)[:1000], did))
+            conn.execute('INSERT OR REPLACE INTO delivery_reference_waits VALUES(?,?)',
+                         (did, time.time() + max(0, seconds)))
 
     def reference_attempts(self, did):
         with self.db() as conn:
@@ -1695,6 +1737,7 @@ class TelegramCampaignGateway:
         self.source_locks = {}
         self.source_scan_state = {}
         self.source_group_ids = {}
+        self.username_retry_at = {}
         self.source_reference_retry_at = {}
         self.source_reference_errors = {}
 
@@ -2133,7 +2176,8 @@ class TelegramCampaignGateway:
                 if cached_hash:
                     audit(f'Sessão {name}: usando hash previamente coletado nesta sessão para o lead #{expected}.')
                     return checked(InputUser(expected, int(cached_hash)))
-            if payload.get('username') and not payload.get('_collect_source_only'):
+            username_key = (name, expected, str(payload.get('username') or '').strip().lower())
+            if payload.get('username') and not payload.get('_collect_source_only') and time.time() >= self.username_retry_at.get(username_key, 0):
                 username = payload['username'].strip().lstrip('@')
                 if not refresh and not payload.get('_collect_source_only'):
                     try:
@@ -2152,7 +2196,8 @@ class TelegramCampaignGateway:
                         return checked(entity)
                 # If the username no longer resolves, continue with exported ID/hash
                 # and the source group instead of ending resolution prematurely.
-                audit(f'Sessão {name}: username não retornou o ID esperado; tentando hash e grupo de origem.')
+                self.username_retry_at[username_key] = time.time() + 300
+                audit(f'Sessão {name}: username não retornou o ID esperado; consultando a origem pelo ID do contato, sem repetir a consulta ao mesmo username.')
             if not refresh and not payload.get('_collect_source_only'):
                 try:
                     reference = PeerUser(expected) if expected else payload.get('phone')
@@ -2233,6 +2278,10 @@ class TelegramCampaignGateway:
                             state['references'].update(page_references)
                             state['offset'] += received
                             save_progress(source, name, state)
+                            found = state['references'].get(expected)
+                            if found and not payload.get('_collect_source_only'):
+                                audit(f'Sessão {name}: contato localizado na origem pelo ID; referência atualizada e pronta para convite.')
+                                return checked(InputUser(expected, int(found)))
                         if not state['complete']:
                             raise SourceLookupPendingError(
                                 f'Sessão {name}: coleta da origem em andamento; {state["offset"]} membros processados e {state["refreshed"]} contatos atualizados. A próxima página continuará do ponto salvo.', 2)
@@ -2309,6 +2358,8 @@ class TelegramCampaignGateway:
         from telethon.tl.types import InputUser
         audit = getattr(self, 'audit', lambda message: None)
         prefix = f"Grupo {group['slot']} · sessão {name}" if 'slot' in group else f'Sessão {name}'
+        reserve_identity.tracks_request_start = True
+        reserve_identity.request_started = False
         audit(f'{prefix}: conectando ao grupo e resolvendo a identidade do lead.')
         client, peer = await self.peer(group, name)
         user = await self.resolve_lead(client, name, payload)
@@ -2351,14 +2402,17 @@ class TelegramCampaignGateway:
                 raise LeadReferenceInvalidError('O Telegram rejeitou a referência mesmo após atualização nesta sessão. Nenhum convite foi enviado.') from error
         try:
             audit(f'{prefix}: enviando convite ao Telegram.')
+            reserve_identity.request_started = True
             result = await client(InviteToChannelRequest(channel=peer, users=[user]))
         except Exception as error:
             if type(error).__name__ == 'UserIdInvalidError':
+                reserve_identity.request_started = False
                 audit(f'{prefix}: convite rejeitado por referência inválida; atualizando a identidade uma única vez.')
                 user = await self.resolve_lead(client, name, payload, refresh=True)
                 getattr(reserve_identity, 'record_reference', lambda user: None)(user)
                 if user.user_id != user_id:
                     raise LeadReferenceInvalidError('A identidade mudou durante a atualização; o convite não será reenviado.')
+                reserve_identity.request_started = True
                 result = await client(InviteToChannelRequest(channel=peer, users=[user]))
                 if getattr(result, 'missing_invitees', []):
                     return False
@@ -2664,19 +2718,27 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
             attempts += 1
             prefix = f"Grupo {group['slot']}: sessão {name} · lead #{delivery['lead_id']}"
             store.event(cid, f'{prefix}: iniciando adição simultânea.')
+            reservation = store.reservation(delivery['id'], name)
+            if isinstance(getattr(gateway, '_gateway', gateway), TelegramCampaignGateway):
+                reservation.tracks_request_start = True
+                reservation.request_started = False
             try:
-                added = await asyncio.wait_for(gateway.invite(group, name, delivery['payload'],
-                                             store.reservation(delivery['id'], name)), timeout=120)
+                added = await asyncio.wait_for(gateway.invite(group, name, delivery['payload'], reservation), timeout=120)
             except Exception as error:
+                if isinstance(error, TimeoutError) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
+                    error = SourceLookupPendingError('Consulta interrompida antes do envio do convite. Contato adiado; seguindo para outros contatos.', 30)
                 if frozen_account(error):
                     mark_session_frozen(data_dir, name)
                     store.finish(delivery['id'], 'unknown' if isinstance(error, InviteConfirmationError) else 'retry', 'Conta congelada pelo Telegram; sessão suspensa para revisão.')
                     store.event(cid, f'{prefix}: conta congelada pelo Telegram (FROZEN_METHOD_INVALID). Sessão suspensa para revisão no aplicativo oficial; nenhum prazo de liberação foi presumido.')
                     return
                 if isinstance(error, (SourceLookupPendingError, SourceReferenceInvalidError)):
-                    store.finish(delivery['id'], 'retry', str(error))
-                    retry_at[name] = time.time() + getattr(error, 'retry_after', 300)
-                    store.event_recent(cid, f'{prefix}: {error} Retomada automática; as outras sessões continuam.', seconds=60)
+                    delay = getattr(error, 'retry_after', 300)
+                    if isinstance(error, SourceLookupPendingError):
+                        store.defer_reference(delivery['id'], error, max(30, delay) if delay else 0)
+                    else:
+                        store.finish(delivery['id'], 'retry', str(error))
+                    store.event_recent(cid, f'{prefix}: {error} Contato adiado; esta conta seguirá para outros contatos. Retomada automática após o prazo.', seconds=60)
                     continue
                 if isinstance(error, LeadReferenceInvalidError) or type(error).__name__ == 'UserIdInvalidError':
                     store.reference_failed(delivery['id'], name, settings['sessions'], error)
@@ -2969,6 +3031,7 @@ async def campaign_loop(store, cid, gateway):
                             starting_turn = turn
                             turn += 1
                             reference_exhausted = False
+                            deferred_lookup = False
                             previous_reference_failures = store.reference_attempts(delivery['id'])
                             for offset in range(len(available_names)):
                                 candidate = available_names[(starting_turn + offset) % len(available_names)]
@@ -3005,9 +3068,10 @@ async def campaign_loop(store, cid, gateway):
                                         continue
                                     if isinstance(error, (SourceLookupPendingError, SourceReferenceInvalidError)):
                                         used_session = None
-                                        store.finish(delivery['id'], 'retry', str(error))
-                                        store.event_recent(cid, f"Grupo {group['slot']}: sessão {candidate}: {error} O lead foi preservado para retomada.", seconds=60)
-                                        continue
+                                        deferred_lookup = True
+                                        store.defer_reference(delivery['id'], error, max(30, getattr(error, 'retry_after', 300)))
+                                        store.event_recent(cid, f"Grupo {group['slot']}: sessão {candidate}: {error} Contato adiado; seguindo para outros contatos.", seconds=60)
+                                        break
                                     if isinstance(error, LeadReferenceInvalidError) or type(error).__name__ == 'UserIdInvalidError':
                                         used_session = None
                                         reference_exhausted = store.reference_failed(delivery['id'], candidate, names, error)
@@ -3024,7 +3088,7 @@ async def campaign_loop(store, cid, gateway):
                                         f"Sessão {candidate} entrou em espera até {brasilia_time(until)} BRT: limite temporário do Telegram ({type(error).__name__}). A tarefa seguirá com as outras sessões."
                                     )
                             if used_session is None:
-                                if reference_exhausted:
+                                if reference_exhausted or deferred_lookup:
                                     continue
                                 details = '; '.join(f'{name}: {type(error).__name__}' for name, error, _ in restriction_errors)
                                 store.finish(delivery['id'], 'retry', f'Sessões em espera: {details}'[:1000])

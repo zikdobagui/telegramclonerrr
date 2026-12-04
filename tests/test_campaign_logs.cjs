@@ -43,3 +43,5 @@ console.log('Named contacts, confirmed outcomes and technical stages passed.');
 
 assert.match(context.render(named, {}, {added:25, unknown:2}), /25 adições confirmadas na tarefa/);
 assert.match(context.render(named, {}, {added:25, unknown:2}), /2 resultado\(s\) ainda sem confirmação/);
+
+assert.match(context.render([{id:14,created:1796300000,message:'Grupo 1: sessão account · lead #123: Consulta parcial. Contato adiado; esta conta seguirá para outros contatos.'}]), /Contato adiado; seguindo para outros/);

@@ -365,6 +365,36 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(error.exception).count('origem inacessível'), 1)
         self.assertNotIn('ID/access_hash', str(error.exception))
 
+    async def test_source_contact_is_usable_as_soon_as_its_page_is_saved(self):
+        from telethon.tl.types import User
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+        gateway.source_page = AsyncMock(side_effect=[([User(id=123, access_hash=-789)], 200), AssertionError('No second page needed for this invitation')])
+        client = AsyncMock()
+        client.get_input_entity.side_effect = ValueError('not cached')
+        user = await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
+        self.assertEqual(user.access_hash, -789)
+        gateway.source_page.assert_awaited_once()
+        self.assertFalse(gateway.source_scan_state[('https://t.me/source', 'one')]['complete'])
+        self.assertEqual(gateway.source_scan_state[('https://t.me/source', 'one')]['offset'], 200)
+
+    async def test_source_resume_does_not_repeat_an_unresolvable_username(self):
+        from telethon.tl.types import User
+        from group_campaigns import SourceLookupPendingError, LeadReferenceInvalidError
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+        gateway.source_page = AsyncMock(side_effect=[([User(id=999, access_hash=789)], 200)] * 5 + [([], 0)])
+        client = AsyncMock(return_value=SimpleNamespace(users=[]))
+        client.get_input_entity.side_effect = ValueError('not cached')
+        payload = {'id': 123, 'username': 'old_username', 'source_group_link': 'https://t.me/source'}
+        with patch('group_campaigns.SOURCE_PAGE_INTERVAL', 0):
+            with self.assertRaises(SourceLookupPendingError):
+                await gateway.resolve_lead(client, 'one', payload)
+            with self.assertRaises(LeadReferenceInvalidError):
+                await gateway.resolve_lead(client, 'one', payload)
+        client.assert_awaited_once()
+        self.assertEqual(gateway.source_page.await_count, 6)
+
     async def test_source_scan_reuses_all_members_without_scanning_per_contact(self):
         from telethon.tl.types import User
         gateway = TelegramCampaignGateway({}, {}, ())
@@ -1753,6 +1783,105 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertIsNone(details[0]['until'])
         self.assertEqual(self.store.groups(cid)[0]['status'], 'ready')
         self.assertEqual(self.store.groups(cid)[0]['today_added'], 1)
+
+    def test_pending_identity_does_not_starve_other_contacts(self):
+        from group_campaigns import parallel_group_additions, SourceLookupPendingError
+        cid, groups = self.task()
+        self.leads(2)
+        calls = []
+        class Gateway:
+            async def invite(self, group, name, payload, reserve_identity):
+                calls.append(payload['id'])
+                if payload['id'] == 100:
+                    raise SourceLookupPendingError('Coleta parcial preservada', 30)
+                return True
+        settings = {**self.store.get(cid)['settings'], 'delay_min': 0, 'delay_max': 0}
+        asyncio.run(asyncio.wait_for(parallel_group_additions(self.store, cid, groups[0], Gateway(), settings['sessions'], settings), 3))
+        self.assertEqual(calls.count(100), 1)
+        self.assertIn(101, calls)
+        self.assertEqual(self.store.snapshot()['campaigns'][0]['counts'], {'added': 1, 'retry': 1})
+
+    def test_lookup_deferral_survives_restart_and_releases_after_deadline(self):
+        cid, groups = self.task()
+        self.leads(2)
+        first = self.store.claim(cid, groups[0]['id'], session_name='one.session')
+        self.store.defer_reference(first['id'], 'Consulta pendente', 60)
+        restarted = CampaignStore(self.temp.name)
+        next_lead = restarted.claim(cid, groups[0]['id'], session_name='two.session')
+        self.assertNotEqual(next_lead['lead_id'], first['lead_id'])
+        restarted.finish(next_lead['id'], 'failed', 'Telegram recusou')
+        with patch('group_campaigns.time.time', return_value=time.time() + 61):
+            resumed = restarted.claim(cid, groups[0]['id'], session_name='one.session')
+        self.assertEqual(resumed['id'], first['id'])
+
+    def test_sequential_pending_lookup_advances_to_another_contact(self):
+        from group_campaigns import SourceLookupPendingError
+        cid, groups = self.task()
+        self.leads(2)
+        store = self.store
+        calls = []
+        class Gateway:
+            async def invite(self, group, name, payload, reserve_identity):
+                calls.append(payload['id'])
+                if payload['id'] == 100:
+                    raise SourceLookupPendingError('Consulta pendente', 30)
+                store.state(cid, 'paused')
+                return True
+            async def close(self):
+                pass
+        asyncio.run(asyncio.wait_for(campaign_loop(store, cid, Gateway()), 3))
+        self.assertEqual(calls, [100, 101])
+        self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 1, 'retry': 1})
+
+    def test_deferred_only_contact_reports_when_it_will_resume(self):
+        cid, groups = self.task()
+        self.leads(1)
+        first = self.store.claim(cid, groups[0]['id'])
+        self.store.defer_reference(first['id'], 'Consulta pendente', 60)
+        delivery, reason = self.store.claim(cid, groups[0]['id'], diagnose=True)
+        self.assertIsNone(delivery)
+        self.assertIn('aguardando atualização dos dados', reason)
+        self.assertIn('próxima retomada', reason)
+
+    def test_ready_new_contact_precedes_unresolved_retry(self):
+        cid, groups = self.task()
+        self.leads(2)
+        first = self.store.claim(cid, groups[0]['id'], session_name='one.session')
+        self.store.finish(first['id'], 'retry', 'Sem referência nesta conta')
+        self.store.update_lead_access_hash(cid, 'one.session', 101, 789)
+        ready = self.store.claim(cid, groups[0]['id'], session_name='one.session')
+        self.assertEqual(ready['payload']['id'], 101)
+
+    def test_same_hash_cannot_erase_reference_failures_and_another_account_cannot_reset_them(self):
+        cid, groups = self.task()
+        self.leads(1)
+        self.store.update_lead_access_hash(cid, 'one.session', 100, 789)
+        first = self.store.claim(cid, groups[0]['id'], session_name='one.session')
+        self.store.reference_failed(first['id'], 'one.session', ['one.session', 'two.session'], 'Hash rejeitado')
+        self.store.update_lead_access_hash(cid, 'one.session', 100, 789)
+        self.assertEqual(self.store.reference_attempts(first['id']), {'one.session'})
+        self.store.update_lead_access_hash(cid, 'two.session', 100, 790)
+        self.assertEqual(self.store.reference_attempts(first['id']), {'one.session'})
+        self.store.update_lead_access_hash(cid, 'one.session', 100, 791)
+        self.assertEqual(self.store.reference_attempts(first['id']), set())
+
+    def test_timeout_before_invite_is_retry_but_timeout_after_send_remains_unknown(self):
+        from group_campaigns import parallel_group_additions
+        for sent in (False, True):
+            with self.subTest(sent=sent):
+                cid, groups = self.task()
+                self.store.import_leads('leads.json', json.dumps([{'id': 700}, {'id': 701}]).encode(), cid=cid)
+                class Gateway:
+                    async def invite(self, group, name, payload, reserve_identity):
+                        if payload['id'] == 700:
+                            reserve_identity.tracks_request_start = True
+                            reserve_identity.request_started = sent
+                            raise TimeoutError()
+                        return True
+                settings = {**self.store.get(cid)['settings'], 'delay_min': 0, 'delay_max': 0}
+                asyncio.run(asyncio.wait_for(parallel_group_additions(self.store, cid, groups[0], Gateway(), settings['sessions'], settings), 3))
+                task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
+                self.assertEqual(task['counts'], {'added': 1, 'unknown' if sent else 'retry': 1})
 
     def test_source_temporary_failure_retries_without_discarding_lead(self):
         from group_campaigns import parallel_group_additions, SourceLookupPendingError

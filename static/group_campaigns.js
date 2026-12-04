@@ -197,6 +197,8 @@
             title = 'Buscando uma referência válida para este contato';
             note = `${attempts ? `Contas tentadas: ${attempts[1]} de ${attempts[2]}. ` : ''}Contato preservado para a próxima tentativa.`;
             tone = 'warning';
+        } else if (/Contato adiado/i.test(raw)) {
+            title = 'Contato adiado; seguindo para outros'; note = 'A consulta será retomada após o prazo. A conta pode processar outros contatos.'; tone = 'waiting';
         } else if (/username não retornou|username ausente|atualizando o username|validando o ID exportado|hash exportado não foi aceito/i.test(raw)) {
             title = 'Atualizando os dados do contato'; note = 'Buscando uma referência válida antes de enviar o convite.'; tone = 'waiting';
         } else if (/intervalo individual de (\d+)s/i.test(raw)) {

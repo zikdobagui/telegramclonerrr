@@ -47,3 +47,5 @@ A coletora atualiza os usernames públicos e salva hashes vinculados à própria
 Uma origem inválida fica temporariamente suspensa para a conta que falhou; contatos de outras origens continuam. O diagnóstico mostra o endereço que precisa de correção. Se o arquivo guardar `source_group_id`, um username antigo pode ser recuperado pelo ID exato no cache ou nos diálogos da própria conta, sem reutilizar o hash de grupo de outra sessão. A importação preserva esses metadados também quando estão apenas no cabeçalho do JSON.
 
 Os convites de contas diferentes podem executar simultaneamente; a fila de operações é mantida por conta para evitar sobreposição da mesma sessão entre tarefas.
+
+Consultas de identidade pendentes adiam apenas o contato por um prazo persistido; a conta pode seguir para outros contatos. Referências já disponíveis têm prioridade sobre consultas sem solução. A coleta pode liberar o convite assim que a página com o ID esperado for salva. Repetir o mesmo hash não apaga rejeições anteriores, e uma referência nova limpa apenas a tentativa da conta que a atualizou.
