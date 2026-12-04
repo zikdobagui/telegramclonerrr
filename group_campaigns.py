@@ -1301,7 +1301,7 @@ class CampaignStore:
 
     def update_lead_access_hashes(self, cid, session_name, references):
         clean = [(int(uid), str(access_hash)) for uid, access_hash in references
-                 if str(uid).isdigit() and str(access_hash or '').isdigit()]
+                 if str(uid).isdigit() and re.fullmatch(r'-?[0-9]+', str(access_hash or '')) and -(2**63) <= int(access_hash) < 2**63 and int(access_hash) != 0]
         if not clean:
             return 0
         with self.db() as conn:
@@ -1325,8 +1325,20 @@ class CampaignStore:
             conn.executemany('INSERT OR REPLACE INTO campaign_lead_references VALUES(?,?,?,?,?)', references_to_store)
             placeholders = ','.join('?' * len(lead_ids))
             params = (cid, *lead_ids)
-            conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN (SELECT id FROM deliveries WHERE campaign_id=? AND lead_id IN ({placeholders}) AND status IN ('retry','unresolved','failed'))", params)
-            conn.execute(f"UPDATE deliveries SET status='retry',error='Hash atualizado pela sessão de origem.' WHERE campaign_id=? AND lead_id IN ({placeholders}) AND status IN ('unresolved','failed')", params)
+            recoverable = [row[0] for row in conn.execute(f"""
+                SELECT d.id FROM deliveries d
+                WHERE d.campaign_id=? AND d.lead_id IN ({placeholders})
+                  AND (d.status IN ('retry','unresolved') OR
+                       (d.status='failed' AND (
+                           EXISTS (SELECT 1 FROM delivery_reference_failures f WHERE f.delivery_id=d.id)
+                           OR EXISTS (SELECT 1 FROM campaign_lead_exclusions e
+                                      WHERE e.campaign_id=d.campaign_id AND e.lead_id=d.lead_id
+                                        AND e.reason='LeadReferenceExhausted'))))
+            """, params)]
+            if recoverable:
+                delivery_slots = ','.join('?' * len(recoverable))
+                conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN ({delivery_slots})", recoverable)
+                conn.execute(f"UPDATE deliveries SET status='retry',error='Hash atualizado pela sessão de origem.' WHERE id IN ({delivery_slots})", recoverable)
             conn.execute(f"DELETE FROM campaign_lead_exclusions WHERE campaign_id=? AND lead_id IN ({placeholders}) AND reason='LeadReferenceExhausted'", params)
         return len(references_to_store)
 
@@ -1867,6 +1879,53 @@ class TelegramCampaignGateway:
         before_send()
         await client(DeleteChannelRequest(peer))
 
+    async def prepare_sources(self, store, cid, names):
+        """Refresh imported sources before claims, including reference-exhausted leads."""
+        with store.db() as conn:
+            rows = conn.execute("""
+                SELECT DISTINCT canonical.payload FROM campaign_leads selected
+                JOIN leads lead ON lead.id=selected.lead_id
+                JOIN leads canonical ON canonical.id=COALESCE(lead.canonical_id,lead.id)
+                WHERE selected.campaign_id=?
+            """, (cid,)).fetchall()
+        samples = {}
+        for row in rows:
+            payload = json.loads(row['payload'])
+            if payload.get('source_group_link') and str(payload.get('id', '')).isdigit():
+                samples.setdefault(payload['source_group_link'], payload)
+        ready = True
+        for source, payload in samples.items():
+            if store.get(cid)['status'] != 'running':
+                return False
+            state = self.source_scan_state.get(source)
+            if state and state.get('complete'):
+                continue
+            owner = store.get_source_collector(cid, source)
+            if owner and owner not in names:
+                store.event_recent(cid, f'Coleta da origem aguardando a sessão {owner}. Os hashes pertencem a esta sessão; nenhum convite será enviado com outra conta.', seconds=60)
+                ready = False
+                continue
+            name = owner or names[0]
+            try:
+                client = await self.client(name)
+                await self.resolve_lead(client, name, payload)
+            except Exception as error:
+                # The sample may be absent while the remaining imported members
+                # were successfully refreshed. Their references are still usable.
+                state = self.source_scan_state.get(source)
+                if isinstance(error, LeadReferenceInvalidError) and state and state.get('complete'):
+                    continue
+                ready = False
+                data_dir = os.path.dirname(store.path)
+                if session_auth_error(error) is not None:
+                    place_session_on_wait(data_dir, name, session_auth_error(error))
+                elif frozen_account(error):
+                    mark_session_frozen(data_dir, name)
+                elif session_restriction(error):
+                    place_session_on_wait(data_dir, name, error)
+                store.event_recent(cid, f'Sessão {name}: coleta da origem não concluída ({type(error).__name__}: {str(error)[:240]}). Contatos preservados; aguardando nova coleta antes dos convites.', seconds=60)
+        return ready
+
     async def resolve_lead(self, client, name, payload, refresh=False):
         from telethon import utils
         from telethon.tl.types import InputUser, PeerUser
@@ -1878,6 +1937,8 @@ class TelegramCampaignGateway:
         def checked(entity):
             if getattr(entity, 'deleted', False) is True:
                 raise InputUserDeactivatedError(None)
+            if getattr(entity, 'min', False) is True:
+                raise LeadReferenceInvalidError('O Telegram retornou apenas uma referência parcial do usuário; ela não permite convites.')
             user = utils.get_input_user(entity)
             if not getattr(user, 'user_id', None) or not getattr(user, 'access_hash', None):
                 raise LeadReferenceInvalidError('A sessão não obteve uma referência válida de usuário.')
@@ -1887,6 +1948,98 @@ class TelegramCampaignGateway:
 
         try:
             lookup = getattr(self, 'lookup_lead_reference', None)
+            source = payload.get('source_group_link')
+            if source and expected:
+                async with self.source_locks.setdefault(source, asyncio.Lock()):
+                    try:
+                        audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')
+                        current_collector = getattr(self, 'get_source_collector', lambda source: None)(source)
+                        if current_collector and current_collector != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {current_collector} está coletando os hashes do grupo de origem; os contatos serão convidados pela própria sessão coletora.', 5)
+                        scan_state = self.source_scan_state.get(source)
+                        if scan_state and scan_state.get('session') != name and not current_collector:
+                            self.source_scan_state.pop(source, None)
+                            scan_state = None
+                        if scan_state and scan_state.get('complete') and scan_state.get('session') == name and not refresh:
+                            access_hash = scan_state.get('references', {}).get(expected)
+                            if access_hash:
+                                return checked(InputUser(expected, access_hash))
+                            raise LeadReferenceInvalidError(
+                                f'O ID #{expected} não tem referência utilizável entre os membros disponibilizados pelo Telegram à sessão coletora {name}. A lista pode ser limitada por permissões ou membros ocultos.')
+                        register = getattr(self, 'register_source_collector', None)
+                        collector = register(source, name) if register else name
+                        if collector and collector != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {collector} está coletando os hashes do grupo de origem; os contatos serão convidados pela própria sessão coletora.', 5)
+                        source_peer = scan_state['peer'] if scan_state and scan_state.get('session') == name else await asyncio.wait_for(
+                            self.resolve_source_group(client, source), timeout=60)
+                        state = self.source_scan_state.setdefault(source, {
+                            'session': name, 'peer': source_peer,
+                            'complete': False, 'refreshed': 0,
+                        })
+                        if state['session'] != name:
+                            raise SourceLookupPendingError(
+                                f'A sessão {state["session"]} está atualizando a origem; aguardando os hashes dessa sessão.', 5)
+                        audit(f'Sessão {name}: coleta da origem iniciada; todos os membros disponíveis serão atualizados antes dos convites.')
+                        state['complete'] = False
+                        state['refreshed'] = 0
+                        state['references'] = {}
+                        members = await asyncio.wait_for(
+                            client.get_participants(state['peer'], limit=None), timeout=300)
+                        found = None
+                        persist_many = getattr(self, 'persist_lead_references', None)
+                        persist_one = getattr(self, 'persist_lead_reference', None)
+                        for start in range(0, len(members), 200):
+                            batch = members[start:start + 200]
+                            page_references = [(int(entity.id), entity.access_hash)
+                                               for entity in batch
+                                               if getattr(entity, 'id', None) and getattr(entity, 'access_hash', None)
+                                               and not getattr(entity, 'min', False) and not getattr(entity, 'deleted', False)]
+                            state['references'].update(page_references)
+                            if persist_many and page_references:
+                                state['refreshed'] += persist_many(name, page_references) or 0
+                            elif persist_one:
+                                for entity_id, access_hash in page_references:
+                                    state['refreshed'] += bool(persist_one(name, entity_id, access_hash))
+                            found = found or next((entity for entity in batch
+                                                  if getattr(entity, 'id', None) == expected
+                                                  and getattr(entity, 'id', None) in state['references']), None)
+                        state['complete'] = True
+                        audit(f'Sessão {name}: coleta da origem concluída: {len(members)} membros retornados, {len(state["references"])} referências utilizáveis e {state["refreshed"]} contatos da tarefa atualizados. Os convites usarão esta sessão; hashes não são compartilhados entre contas.')
+                        if found:
+                            cached_hash = lookup(name, expected) if lookup else None
+                            return checked(InputUser(expected, int(cached_hash))) if cached_hash else checked(found)
+                        audit(f'Sessão {name}: coletou {state["refreshed"]} hashes; ID #{expected} não tem referência utilizável na lista disponibilizada pelo Telegram.')
+                        release = getattr(self, 'release_source_collector', None)
+                        if release:
+                            release(source, name)
+                        state.setdefault('absent_ids', set()).add(expected)
+                        raise LeadReferenceInvalidError('O Telegram não disponibilizou uma referência utilizável deste contato no grupo de origem. Verifique membros ocultos e permissões da sessão coletora.')
+                    except TimeoutError:
+                        release = getattr(self, 'release_source_collector', None)
+                        if release:
+                            release(source, name)
+                        raise
+                    except (LeadReferenceInvalidError, InputUserDeactivatedError, SourceLookupPendingError):
+                        raise
+                    except Exception as error:
+                        clear_collector = getattr(self, 'clear_source_collector', None)
+                        if session_auth_error(error) or frozen_account(error) or session_restriction(error):
+                            if clear_collector:
+                                clear_collector(source, name)
+                            self.source_scan_state.pop(source, None)
+                            raise
+                        if transient_request(error):
+                            raise SourceLookupPendingError(
+                                f'Consulta do grupo de origem interrompida ({type(error).__name__}: {str(error)[:180]}); a coleta será repetida antes dos convites.', 30) from error
+                        # Preserve the actual failure; the next account may become collector.
+                        if clear_collector:
+                            clear_collector(source, name)
+                        self.source_scan_state.pop(source, None)
+                        raise LeadReferenceInvalidError(
+                            f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
+                        ) from error
             if expected and lookup and not refresh:
                 cached_hash = lookup(name, expected)
                 if cached_hash:
@@ -1924,81 +2077,7 @@ class TelegramCampaignGateway:
                     return checked(entity)
                 except (ValueError, TypeError, KeyError, UserIdInvalidError):
                     audit(f'Sessão {name}: o hash exportado não foi aceito; consultando o grupo de origem para atualizar a referência.')
-            source = payload.get('source_group_link')
-            if source and expected:
-                async with self.source_locks.setdefault(source, asyncio.Lock()):
-                    try:
-                        completed_scan = self.source_scan_state.get(source)
-                        if completed_scan and completed_scan.get('complete') and not (refresh and completed_scan.get('session') == name):
-                            raise LeadReferenceInvalidError(
-                                f'O ID #{expected} não apareceu na coleta completa do grupo de origem.')
-                        audit(f'Sessão {name}: entrando no grupo de origem para atualizar a referência do contato.')
-                        current_collector = getattr(self, 'get_source_collector', lambda source: None)(source)
-                        if current_collector and current_collector != name:
-                            raise SourceLookupPendingError(
-                                f'A sessão {current_collector} está coletando os hashes do grupo de origem; esta sessão aguardará a referência compartilhada da tarefa.', 5)
-                        scan_state = self.source_scan_state.get(source)
-                        source_peer = scan_state['peer'] if scan_state and scan_state.get('session') == name else await asyncio.wait_for(
-                            self.resolve_source_group(client, source), timeout=60)
-                        register = getattr(self, 'register_source_collector', None)
-                        collector = register(source, name) if register else name
-                        if collector and collector != name:
-                            raise SourceLookupPendingError(
-                                f'A sessão {collector} está coletando os hashes do grupo de origem; esta sessão aguardará a referência compartilhada da tarefa.', 5)
-                        state = self.source_scan_state.setdefault(source, {
-                            'session': name, 'peer': source_peer,
-                            'complete': False, 'refreshed': 0,
-                        })
-                        if state['session'] != name:
-                            raise SourceLookupPendingError(
-                                f'A sessão {state["session"]} está atualizando a origem; aguardando os hashes dessa sessão.', 5)
-                        members = await asyncio.wait_for(
-                            client.get_participants(state['peer'], limit=None), timeout=300)
-                        state['complete'] = True
-                        found = None
-                        persist_many = getattr(self, 'persist_lead_references', None)
-                        persist_one = getattr(self, 'persist_lead_reference', None)
-                        for start in range(0, len(members), 200):
-                            batch = members[start:start + 200]
-                            page_references = [(int(entity.id), entity.access_hash)
-                                               for entity in batch
-                                               if getattr(entity, 'id', None) and getattr(entity, 'access_hash', None)]
-                            if persist_many and page_references:
-                                state['refreshed'] += persist_many(name, page_references) or 0
-                            elif persist_one:
-                                for entity_id, access_hash in page_references:
-                                    state['refreshed'] += bool(persist_one(name, entity_id, access_hash))
-                            found = found or next((entity for entity in batch
-                                                  if getattr(entity, 'id', None) == expected), None)
-                        if found:
-                            audit(f'Sessão {name}: coletou {state["refreshed"]} hashes da lista completa da origem; cache vinculado a esta sessão.')
-                            cached_hash = lookup(name, expected) if lookup else None
-                            return checked(InputUser(expected, int(cached_hash))) if cached_hash else checked(found)
-                        audit(f'Sessão {name}: coletou {state["refreshed"]} hashes; ID #{expected} não está na lista da origem.')
-                        release = getattr(self, 'release_source_collector', None)
-                        if release:
-                            release(source, name)
-                        state.setdefault('absent_ids', set()).add(expected)
-                        raise LeadReferenceInvalidError('O contato não foi encontrado entre os participantes retornados pelo grupo de origem.')
-                    except (TimeoutError, LeadReferenceInvalidError, InputUserDeactivatedError, SourceLookupPendingError):
-                        raise
-                    except Exception as error:
-                        clear_collector = getattr(self, 'clear_source_collector', None)
-                        if session_auth_error(error) or frozen_account(error) or session_restriction(error):
-                            if clear_collector:
-                                clear_collector(source, name)
-                            self.source_scan_state.pop(source, None)
-                            raise
-                        if transient_request(error):
-                            raise SourceLookupPendingError(
-                                f'Consulta do grupo de origem interrompida ({type(error).__name__}: {str(error)[:180]}); a sessão coletora retomará do último bloco salvo.', 30) from error
-                        # Preserve the actual failure; the next account may become collector.
-                        if clear_collector:
-                            clear_collector(source, name)
-                        self.source_scan_state.pop(source, None)
-                        raise LeadReferenceInvalidError(
-                            f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
-                        ) from error
+
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
@@ -2465,7 +2544,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
 async def campaign_loop(store, cid, gateway):
     settings = store.get(cid)['settings']
     names = settings['sessions']
-    if isinstance(gateway, TelegramCampaignGateway):
+    if isinstance(getattr(gateway, '_gateway', gateway), TelegramCampaignGateway):
         gateway.audit = lambda message: store.event(cid, message)
         gateway.persist_group = lambda gid, **values: store.group_update(gid, **values)
         gateway.persist_lead_reference = lambda session_name, telegram_id, access_hash: store.update_lead_access_hash(
@@ -2629,6 +2708,10 @@ async def campaign_loop(store, cid, gateway):
                             next_wait = min((waits[name]['until'] for name in waits if waits[name].get('until')), default=None)
                             await wait(max(1, min(60, next_wait - time.time())) if next_wait else 60)
                             continue
+                        if hasattr(gateway, 'prepare_sources') and not await gateway.prepare_sources(store, cid, available_names):
+                            had_work = True
+                            await wait(30)
+                            break
                         expired = expired_session_waits(data_dir, names)
                         if expired:
                             store.event_once(cid, 'Espera de spam/flood encerrada para: ' + ', '.join(expired) + '. A tarefa continua ativa e está testando estas sessões novamente agora.')

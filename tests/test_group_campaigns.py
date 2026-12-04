@@ -171,10 +171,108 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual((user.user_id, user.access_hash), (123, 789))
             self.assertEqual(store.lookup_lead_access_hash(cid, 'one', 124), '790')
-            client.get_input_entity.assert_awaited_once()
-            client.get_entity.assert_awaited_once_with(InputUser(123, 456))
+            client.get_input_entity.assert_not_awaited()
+            client.get_entity.assert_not_awaited()
             gateway.resolve_source_group.assert_awaited_once_with(client, 'https://t.me/source')
             client.get_participants.assert_awaited_once_with('source-peer', limit=None)
+
+    async def test_shared_gateway_refreshes_source_before_parallel_invites(self):
+        await self._assert_shared_source_refresh(parallel=True)
+
+    async def test_shared_gateway_refreshes_source_before_sequential_invites(self):
+        await self._assert_shared_source_refresh(parallel=False)
+
+    async def _assert_shared_source_refresh(self, parallel):
+        from group_campaigns import CampaignConnectionPool
+        from telethon.errors import UserNotParticipantError
+        from telethon.tl.types import User
+        pool = CampaignConnectionPool()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                store = CampaignStore(directory)
+                names = ['collector', 'other']
+                cid = store.create({'name': 'Source preflight', 'count': 1, 'warming': False,
+                                    'parallel_sessions': parallel}, names)
+                group = store.groups(cid)[0]
+                store.group_update(group['id'], status='ready', channel_id='42')
+                store.state(cid, 'running')
+                store.import_leads('source.json', json.dumps({
+                    'source_group_link': 'https://t.me/source',
+                    'members': [{'id': 123, 'access_hash': 456}, {'id': 124, 'access_hash': 457}]
+                }).encode(), cid=cid)
+                # Both contacts were exhausted by the broken previous release.
+                for uid in (123, 124):
+                    delivery = store.claim(cid, group['id'])
+                    for name in names:
+                        store.reference_failed(delivery['id'], name, names, 'old hash invalid')
+                self.assertEqual(store.export_leads(cid), [])
+                gateway = TelegramCampaignGateway({}, dict.fromkeys(names, {}), ())
+                client = AsyncMock()
+                client.get_participants.return_value = [
+                    User(id=123, access_hash=-789), User(id=124, access_hash=790)]
+                gateway.client = AsyncMock(return_value=client)
+                gateway.peer = AsyncMock(return_value=(client, 'destination'))
+                gateway.member_count = AsyncMock(return_value=0)
+                gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+                invitations = []
+
+                async def request(request):
+                    kind = type(request).__name__
+                    if kind == 'InviteToChannelRequest':
+                        # Both references must already be persisted before any invite.
+                        self.assertEqual(store.lookup_lead_access_hash(cid, 'collector', 123), '-789')
+                        self.assertEqual(store.lookup_lead_access_hash(cid, 'collector', 124), '790')
+                        self.assertIsNone(store.lookup_lead_access_hash(cid, 'other', 123))
+                        invitations.append(request.users[0])
+                        return SimpleNamespace()
+                    if kind == 'GetParticipantRequest':
+                        if not invitations:
+                            raise UserNotParticipantError(None)
+                        store.state(cid, 'paused')
+                        return SimpleNamespace(participant=SimpleNamespace())
+                    raise AssertionError(kind)
+
+                client.side_effect = request
+                shared = pool.attach(gateway)
+                await asyncio.wait_for(campaign_loop(store, cid, shared), timeout=5)
+                self.assertEqual([(user.user_id, user.access_hash) for user in invitations], [(123, -789)])
+                self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 1, 'retry': 1})
+                self.assertEqual(store.get_source_collector(cid, 'https://t.me/source'), 'collector')
+                client.get_participants.assert_awaited_once_with('source-peer', limit=None)
+                self.assertTrue(any('coleta da origem concluída' in event['message']
+                                    for event in store.snapshot()['campaigns'][0]['events']))
+                client.get_entity.assert_not_awaited()
+        finally:
+            pool.loop.call_soon_threadsafe(pool.loop.stop)
+            pool.thread.join(2)
+            pool.loop.close()
+
+    async def test_source_scan_reuses_all_members_without_scanning_per_contact(self):
+        from telethon.tl.types import User
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+        client = AsyncMock()
+        client.get_participants.return_value = [
+            User(id=123, access_hash=-789), User(id=124, access_hash=790)]
+        first = await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
+        second = await gateway.resolve_lead(client, 'one', {'id': 124, 'source_group_link': 'https://t.me/source'})
+        self.assertEqual((first.access_hash, second.access_hash), (-789, 790))
+        client.get_participants.assert_awaited_once()
+        gateway.resolve_source_group.assert_awaited_once()
+
+    async def test_source_scan_does_not_use_partial_or_deleted_user_hashes(self):
+        from telethon.tl.types import User
+        from group_campaigns import LeadReferenceInvalidError
+        gateway = TelegramCampaignGateway({}, {}, ())
+        gateway.resolve_source_group = AsyncMock(return_value='source-peer')
+        gateway.persist_lead_references = lambda name, refs: saved.extend(refs) or len(refs)
+        saved = []
+        client = AsyncMock()
+        client.get_participants.return_value = [User(id=123, access_hash=456, min=True),
+            User(id=124, access_hash=-789), User(id=125, access_hash=987, deleted=True)]
+        with self.assertRaises(LeadReferenceInvalidError):
+            await gateway.resolve_lead(client, 'one', {'id': 123, 'source_group_link': 'https://t.me/source'})
+        self.assertEqual(saved, [(124, -789)])
 
     async def test_missing_exported_user_falls_back_to_source_after_key_error(self):
         from telethon.tl.types import User
@@ -1099,6 +1197,28 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(self.store.snapshot()['campaigns'][0]['active_lead_count'], 1)
         with self.store.db() as conn:
             self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (delivery['id'],)).fetchone()['status'], 'retry')
+
+    def test_source_hash_refresh_preserves_confirmed_unknown_and_privacy_results(self):
+        cid, groups = self.task()
+        self.leads(4)
+        rows = []
+        # Create terminal histories without retaining the per-day reservation.
+        for status in ('failed', 'added', 'unknown'):
+            delivery = self.store.claim(cid, groups[0]['id'])
+            if delivery is None:
+                with self.store.db() as conn:
+                    conn.execute("UPDATE deliveries SET day='old-cycle' WHERE campaign_id=?", (cid,))
+                delivery = self.store.claim(cid, groups[0]['id'])
+            self.store.finish(delivery['id'], status, 'Privacy restriction' if status == 'failed' else '')
+            rows.append((delivery['id'], delivery['payload']['id'], status))
+            with self.store.db() as conn:
+                conn.execute("UPDATE deliveries SET day='old-cycle' WHERE campaign_id=?", (cid,))
+        self.assertEqual(self.store.update_lead_access_hashes(cid, 'one.session',
+            [(uid, -789) for _, uid, _ in rows]), 3)
+        with self.store.db() as conn:
+            for did, uid, status in rows:
+                self.assertEqual(conn.execute('SELECT status FROM deliveries WHERE id=?', (did,)).fetchone()[0], status)
+                self.assertEqual(self.store.lookup_lead_access_hash(cid, 'one.session', uid), '-789')
 
     def test_refreshed_source_hash_is_saved_and_reserved_only_for_its_session(self):
         names = ['collector.session', 'other.session']
