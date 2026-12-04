@@ -74,3 +74,65 @@ class ConnectionPoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(peak, 2)
         finally:
             await gateway.close()
+
+    async def test_monitoring_and_source_preparation_do_not_lock_unrelated_accounts(self):
+        import threading
+        for method, args in (
+            ('member_count', ({'creator': 'one'},)),
+            ('check_delivery', ({'creator': 'one'}, {})),
+            ('prepare_sources', (None, 1, ['one', 'two'])),
+        ):
+            with self.subTest(method=method):
+                entered = threading.Event()
+                class Gateway:
+                    sessions = {'one': {}, 'two': {}}
+                    release = None
+                    async def blocked(self, *args):
+                        self.release = asyncio.Event()
+                        entered.set()
+                        await self.release.wait()
+                        return True
+                    member_count = blocked
+                    check_delivery = blocked
+                    prepare_sources = blocked
+                    async def invite(self, group, name):
+                        return name
+                    async def close(self):
+                        pass
+                raw = Gateway()
+                gateway = self.pool.attach(raw)
+                pending = asyncio.create_task(getattr(gateway, method)(*args))
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                    self.assertEqual(await asyncio.wait_for(gateway.invite({}, 'two'), .5), 'two')
+                finally:
+                    if raw.release:
+                        self.pool.loop.call_soon_threadsafe(raw.release.set)
+                    await pending
+                    await gateway.close()
+
+    async def test_closing_one_task_does_not_wait_for_accounts_reserved_by_another(self):
+        import threading
+        first = self.pool.attach(TelegramCampaignGateway({}, {'same': {}}, (1, 'test')))
+        second = self.pool.attach(TelegramCampaignGateway({}, {'same': {}}, (1, 'test')))
+        client = SimpleNamespace(disconnect=AsyncMock())
+        self.pool.clients['same'] = client
+        entered = threading.Event()
+        release = None
+        async def hold_account():
+            nonlocal release
+            release = asyncio.Event()
+            async with self.pool.operation_locks.setdefault('same', asyncio.Lock()):
+                entered.set()
+                await release.wait()
+        future = asyncio.run_coroutine_threadsafe(hold_account(), self.pool.loop)
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            await asyncio.wait_for(first.close(), .5)
+            client.disconnect.assert_not_awaited()
+        finally:
+            if release:
+                self.pool.loop.call_soon_threadsafe(release.set)
+            await asyncio.wrap_future(future)
+            await second.close()
+        client.disconnect.assert_awaited_once()

@@ -625,9 +625,26 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             gateway.peer = AsyncMock(side_effect=lambda group, name: (owner if name == 'owner' else sender, 'peer'))
             delivery = {'resolved_id': '123', 'resolved_hash': '456', 'session_name': 'sender'}
             self.assertTrue(await gateway.check_delivery({'creator': 'owner'}, delivery))
-            self.assertIn('owner', frozen_sessions(directory))
-            self.assertEqual([call.args[1] for call in gateway.peer.await_args_list], ['owner', 'sender'])
+            self.assertEqual([call.args[1] for call in gateway.peer.await_args_list], ['sender'])
+            owner.assert_not_awaited()
             self.assertEqual(type(sender.await_args.args[0]).__name__, 'GetParticipantRequest')
+
+    async def test_slow_sender_does_not_prevent_confirmation_by_another_account(self):
+        from telethon.tl.types import InputUser
+        gateway = TelegramCampaignGateway({}, {'sender': {}, 'owner': {}}, ())
+        owner = AsyncMock(return_value=SimpleNamespace(participant=SimpleNamespace()))
+        owner.get_input_entity.return_value = InputUser(123, 789)
+        async def peer(group, name):
+            if name == 'sender':
+                await asyncio.Event().wait()
+            return owner, 'destination'
+        gateway.peer = AsyncMock(side_effect=peer)
+        with patch('group_campaigns.CONFIRMATION_ACCOUNT_TIMEOUT', .01):
+            result = await asyncio.wait_for(gateway.check_delivery({'id': 1, 'creator': 'owner'},
+                {'id': 1, 'resolved_id': '123', 'resolved_hash': '456', 'session_name': 'sender'}), .5)
+        self.assertTrue(result)
+        self.assertEqual([call.args[1] for call in gateway.peer.await_args_list], ['sender', 'owner'])
+        self.assertEqual(type(owner.await_args.args[0]).__name__, 'GetParticipantRequest')
 
     async def test_identity_timeout_is_temporary_not_an_invalid_lead(self):
         from group_campaigns import SourceLookupPendingError
@@ -1783,6 +1800,58 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertIsNone(details[0]['until'])
         self.assertEqual(self.store.groups(cid)[0]['status'], 'ready')
         self.assertEqual(self.store.groups(cid)[0]['today_added'], 1)
+
+    def test_slow_monitoring_and_source_preparation_cannot_prevent_first_invite(self):
+        cid, groups = self.task()
+        self.leads(1)
+        store = self.store
+        calls = []
+        for group in groups:
+            store.group_update(group['id'], channel_id=str(group['id']), creator='one.session')
+        class Gateway:
+            async def member_count(self, group):
+                await asyncio.Event().wait()
+            async def prepare_sources(self, *args):
+                await asyncio.Event().wait()
+            async def invite(self, group, name, payload, reserve_identity):
+                calls.append(payload['id'])
+                store.state(cid, 'paused')
+                return True
+            async def close(self):
+                pass
+        with patch('group_campaigns.GROUP_MONITOR_TIMEOUT', .01), patch('group_campaigns.SOURCE_PREPARATION_TIMEOUT', .01):
+            asyncio.run(asyncio.wait_for(campaign_loop(store, cid, Gateway()), 2))
+        self.assertEqual(calls, [100])
+        self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 1})
+        self.assertTrue(any('contagens demorou' in event['message'] for event in store.snapshot()['campaigns'][0]['events']))
+
+    def test_unknown_only_base_is_presented_as_reconciliation_and_not_resent(self):
+        cid, groups = self.task()
+        self.leads(1)
+        delivery = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(delivery['id'], 'unknown', 'Resposta antiga não confirmada')
+        store = self.store
+        task = store.snapshot()['campaigns'][0]
+        self.assertEqual(task['execution_state'], 'reconciling')
+        self.assertIn('Sem contatos novos', task['execution_reason'])
+        self.assertTrue(store.current_base_exhausted(cid, task['settings']['sessions'], ignore_unknown=True))
+        self.assertFalse(store.current_base_exhausted(cid, task['settings']['sessions']))
+        calls = []
+        class Gateway:
+            async def check_delivery(self, group, row):
+                calls.append(row['id'])
+                asyncio.get_running_loop().call_later(.02, store.state, cid, 'paused')
+                return None
+            async def prepare_sources(self, *args):
+                raise AssertionError('No new contacts need source collection')
+            async def invite(self, *args):
+                raise AssertionError('An uncertain invitation must not be resent')
+            async def close(self):
+                pass
+        asyncio.run(asyncio.wait_for(campaign_loop(store, cid, Gateway()), 2))
+        self.assertEqual(calls, [delivery['id']])
+        self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'unknown': 1})
+        self.assertTrue(any('Verificando resultados anteriores' in event['message'] for event in store.snapshot()['campaigns'][0]['events']))
 
     def test_pending_identity_does_not_starve_other_contacts(self):
         from group_campaigns import parallel_group_additions, SourceLookupPendingError

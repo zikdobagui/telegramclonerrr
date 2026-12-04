@@ -19,6 +19,10 @@ from zoneinfo import ZoneInfo
 
 BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
 SOURCE_PAGE_INTERVAL = 2
+GROUP_MONITOR_TIMEOUT = 3
+CONFIRMATION_TIMEOUT = 12
+CONFIRMATION_ACCOUNT_TIMEOUT = 3
+SOURCE_PREPARATION_TIMEOUT = 10
 INVITE_LOG_CONTEXT = ContextVar('campaign_invite_log_context', default=None)
 
 
@@ -1071,7 +1075,7 @@ class CampaignStore:
         with self.db() as conn:
             return self._lead_count(conn, cid)
 
-    def current_base_exhausted(self, cid, session_names):
+    def current_base_exhausted(self, cid, session_names, ignore_unknown=False):
         """Whether every currently selected identity is terminal in each runnable scope."""
         task = self.get(cid)
         groups = self.groups(cid)
@@ -1105,8 +1109,12 @@ class CampaignStore:
                              [(name,) for name in session_names])
             conn.execute('CREATE TEMP TABLE exhausted_used(id INTEGER PRIMARY KEY)')
 
+            checked_scopes = set()
             for group in ready:
                 scope = group['slot'] if settings['dedup'] == 'group' else 0
+                if scope in checked_scopes:
+                    continue
+                checked_scopes.add(scope)
                 conn.execute('DELETE FROM exhausted_used')
                 conn.execute('''INSERT OR IGNORE INTO exhausted_used
                                 SELECT COALESCE(lead.canonical_id,lead.id)
@@ -1128,7 +1136,7 @@ class CampaignStore:
                     WHERE delivery.campaign_id=? AND delivery.scope=?
                       AND delivery.status='unknown' AND excluded.id IS NULL LIMIT 1
                 ''', (cid, scope)).fetchone()
-                if unknown:
+                if unknown and not ignore_unknown:
                     return False
                 retry = conn.execute('''
                     SELECT 1 FROM deliveries delivery
@@ -1637,6 +1645,11 @@ class CampaignStore:
                 task['logs_cleared_through'] = cleared['through_id'] if cleared else 0
                 task['events'] = self.present_events(conn, conn.execute('SELECT id,message,created FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 500', (cid, task['logs_cleared_through'])), cid)
                 task['counts'] = self._delivery_counts(conn, cid)
+                task['execution_state'] = task['status']
+                task['execution_reason'] = ''
+                if task['status'] == 'running' and task['counts'].get('unknown') and not task['counts'].get('sending') and self.current_base_exhausted(cid, task['settings'].get('sessions', []), ignore_unknown=True):
+                    task['execution_state'] = 'reconciling'
+                    task['execution_reason'] = f"Sem contatos novos disponíveis nesta lista. Verificando {task['counts']['unknown']} resultados anteriores sem confirmação. Nenhum contato incerto será reenviado sem verificar a participação no Telegram. Importe novos contatos para novas adições."
                 task['active_sessions'] = [row['session_name'] for row in conn.execute("SELECT DISTINCT session_name FROM deliveries WHERE campaign_id=? AND status='sending' AND session_name IS NOT NULL", (cid,))]
                 for group in task['groups']:
                     group['added'] = conn.execute("SELECT count(*) FROM deliveries WHERE group_id=? AND status='added'", (group['id'],)).fetchone()[0]
@@ -1732,6 +1745,7 @@ class TelegramCampaignGateway:
         self.clients = {}
         self.peers = {}
         self.client_locks = {}
+        self.operation_locks = {}
         self.invite_links = {}
         self.invite_locks = {}
         self.source_locks = {}
@@ -2119,6 +2133,13 @@ class TelegramCampaignGateway:
                 ready = False
                 continue
             prepared += 1
+            operation_lock = self.operation_locks.setdefault(name, asyncio.Lock())
+            try:
+                await asyncio.wait_for(operation_lock.acquire(), timeout=1)
+            except TimeoutError:
+                ready = False
+                store.event_recent(cid, f'Coleta inicial aguardando a vez da conta {name}. As outras contas continuam; nenhuma conta livre está bloqueada por esta coleta.', seconds=60)
+                continue
             try:
                 client = await self.client(name)
                 await self.resolve_lead(client, name, {**payload, '_collect_source_only': True})
@@ -2147,6 +2168,8 @@ class TelegramCampaignGateway:
                 elif session_restriction(error):
                     place_session_on_wait(data_dir, name, error)
                 store.event_recent(cid, f'Sessão {name}: coleta da origem não concluída ({type(error).__name__}: {str(error)[:240]}). Contatos preservados; outras contas e origens continuam enquanto esta coleta aguarda retomada.', seconds=60)
+            finally:
+                operation_lock.release()
         return ready
 
     async def resolve_lead(self, client, name, payload, refresh=False):
@@ -2471,9 +2494,9 @@ class TelegramCampaignGateway:
             except UserNotParticipantError:
                 return False
 
-        candidates = list(dict.fromkeys([group['creator'], delivery.get('session_name'), *self.sessions]))
+        candidates = list(dict.fromkeys([delivery.get('session_name'), group['creator'], *self.sessions]))
         candidates = [name for name in candidates
-                      if name and name in self.sessions and name not in frozen_sessions(data_dir)]
+                      if name and name in self.sessions and not session_wait_until(data_dir, name)]
         if candidates:
             rotations = getattr(self, '_delivery_check_offsets', None)
             if rotations is None:
@@ -2481,11 +2504,15 @@ class TelegramCampaignGateway:
             key = (group.get('id'), delivery.get('id', uid))
             start = rotations.get(key, 0) % len(candidates)
             candidates = candidates[start:] + candidates[:start]
+        async def inspect_account(name):
+            async with self.operation_locks.setdefault(name, asyncio.Lock()):
+                return await inspect(name)
+
         tried = 0
         for name in candidates:
             tried += 1
             try:
-                result = await asyncio.wait_for(inspect(name), timeout=10)
+                result = await asyncio.wait_for(inspect_account(name), timeout=CONFIRMATION_ACCOUNT_TIMEOUT)
                 if result is not None:
                     return result
             except Exception as error:
@@ -2493,6 +2520,10 @@ class TelegramCampaignGateway:
                     if data_dir:
                         mark_session_frozen(data_dir, name)
                     audit(f'Sessão {name}: congelada pelo Telegram durante a confirmação; outra sessão verificará o mesmo grupo sem reenviar o convite.')
+                elif session_restriction(error):
+                    if data_dir:
+                        place_session_on_wait(data_dir, name, error)
+                    audit(f'Sessão {name}: em espera do Telegram durante a confirmação; a conta respeitará o prazo e outra conta disponível poderá verificar o resultado.')
                 else:
                     audit(f'Sessão {name}: consulta de confirmação indisponível ({type(error).__name__}); verificando por outra conta disponível.')
             if tried >= 3:
@@ -2525,10 +2556,22 @@ class CampaignConnectionPool:
             if hasattr(gateway, 'clients'):
                 gateway.clients = self.clients
                 gateway.client_locks = self.client_locks
+                gateway.operation_locks = self.operation_locks
         return SharedCampaignGateway(self, gateway)
 
     async def execute(self, gateway, method, args, kwargs):
-        if method in {'invite', 'warm', 'peer'} and len(args) > 1 and isinstance(args[1], str):
+        if method == 'close':
+            with self.guard:
+                if id(gateway) not in self.members:
+                    return
+                self.members.pop(id(gateway))
+                reserved = set().union(*(set(getattr(item, 'sessions', {})) for item in self.members.values()))
+            lock_names = sorted(name for name in self.clients if name not in reserved)
+        elif method in {'prepare_sources', 'check_delivery'}:
+            lock_names = []
+        elif method == 'member_count' and args and isinstance(args[0], dict) and args[0].get('creator'):
+            lock_names = [args[0]['creator']]
+        elif method in {'invite', 'warm', 'peer'} and len(args) > 1 and isinstance(args[1], str):
             lock_names = [args[1]]
         elif method == 'client' and args and isinstance(args[0], str):
             lock_names = [args[0]]
@@ -2539,10 +2582,7 @@ class CampaignConnectionPool:
                 await stack.enter_async_context(self.operation_locks.setdefault(name, asyncio.Lock()))
             if method == 'close':
                 with self.guard:
-                    if id(gateway) not in self.members:
-                        return
-                    self.members.pop(id(gateway))
-                    reserved = set().union(*(set(item.sessions) for item in self.members.values()))
+                    reserved = set().union(*(set(getattr(item, 'sessions', {})) for item in self.members.values()))
                 if not hasattr(gateway, 'clients'):
                     await gateway.close()
                     return
@@ -2859,6 +2899,7 @@ async def campaign_loop(store, cid, gateway):
     warm_failures = {}
     next_confirmation_check = {}
     next_confirmation_index = {}
+    confirmation_group_cursor = 0
     data_dir = os.path.dirname(store.path)
     store.event_recent(cid, f'Executor da tarefa iniciado: {len(names)} sessão(ões) configurada(s). O histórico mostrará cada adição ou motivo de espera.', seconds=30)
 
@@ -2872,13 +2913,31 @@ async def campaign_loop(store, cid, gateway):
             worked = False
             had_work = False
             groups = store.groups(cid)
-            # Check every destination even after its quota is full or while another
-            # slot is receiving leads. Otherwise inaccessible groups look healthy.
+            reconciling_only = store.current_base_exhausted(cid, names, ignore_unknown=True) and any(group['unconfirmed'] for group in groups)
+            if reconciling_only:
+                pending_total = sum(group['unconfirmed'] for group in groups)
+                store.event_recent(cid, f'Verificando resultados anteriores: esta lista não tem contatos novos disponíveis; {pending_total} participações ainda precisam de confirmação no Telegram. A tarefa não reenviará contatos incertos. Importe novos contatos para iniciar novas adições.', seconds=60)
+            # Counting twenty destinations must not put twenty serial network
+            # waits ahead of every invitation. Bound the entire monitoring pass.
             if hasattr(gateway, 'member_count'):
-                for monitored in groups:
-                    if monitored['channel_id'] and monitored['status'] in {'ready', 'warming'}:
-                        await store.refresh_member_count(monitored, gateway)
+                monitored = [group for group in groups if group['channel_id'] and group['status'] in {'ready', 'warming'}]
+                if monitored:
+                    store.event_recent(cid, f'Verificando acesso e contagem de {len(monitored)} grupos; preparando a próxima ação da tarefa.', seconds=60)
+                    try:
+                        await asyncio.wait_for(asyncio.gather(*(store.refresh_member_count(group, gateway) for group in monitored)), timeout=GROUP_MONITOR_TIMEOUT)
+                    except TimeoutError:
+                        store.event_recent(cid, 'A atualização das contagens demorou; as últimas contagens foram mantidas e a execução seguirá sem aguardar todas as consultas.', seconds=60)
                 groups = store.groups(cid)
+            due_confirmations = [group['id'] for group in groups
+                                 if group['unconfirmed'] and time.time() >= next_confirmation_check.get(group['id'], 0)]
+            confirmation_target = None
+            if due_confirmations:
+                for offset in range(len(groups)):
+                    index = (confirmation_group_cursor + offset) % len(groups)
+                    if groups[index]['id'] in due_confirmations:
+                        confirmation_target = groups[index]['id']
+                        confirmation_group_cursor = (index + 1) % len(groups)
+                        break
             if settings['limit_scope'] == 'group':
                 # Try unfinished healthy groups in order. The first one that can
                 # actually reserve work keeps priority; an exhausted lead pool
@@ -2893,7 +2952,7 @@ async def campaign_loop(store, cid, gateway):
                     store.event_recent(cid, f"Grupo {group['slot']}: ignorado por erro ({group['error']}). A tarefa seguirá com o próximo grupo disponível.")
                     continue
                 if group['unconfirmed'] or (settings['limit_scope'] == 'group' and group['today'] >= group['daily_limit']) or (settings['limit_scope'] == 'task' and group['today'] > group['today_added']):
-                    if time.time() >= next_confirmation_check.get(gid, 0) and hasattr(gateway, 'check_delivery'):
+                    if (gid == confirmation_target or not group['unconfirmed']) and time.time() >= next_confirmation_check.get(gid, 0) and hasattr(gateway, 'check_delivery'):
                         next_confirmation_check[gid] = time.time() + 60
                         with store.db() as conn:
                             cycle, _ = store.quota_cycle(conn, cid, group['slot'] if settings['limit_scope'] == 'group' else 0)
@@ -2911,7 +2970,7 @@ async def campaign_loop(store, cid, gateway):
 
                         async def inspect_delivery(delivery):
                             try:
-                                return delivery, await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=30)
+                                return delivery, await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=CONFIRMATION_TIMEOUT)
                             except Exception as error:
                                 store.event_recent(cid, f"Grupo {group['slot']}: consulta de confirmação indisponível ({type(error).__name__}).")
                                 return delivery, None
@@ -2922,6 +2981,8 @@ async def campaign_loop(store, cid, gateway):
                             if confirmed is None:
                                 unresolved += 1
                                 continue
+                            if confirmed is False:
+                                reconciling_only = False
                             store.finish(delivery['id'], 'added' if confirmed else 'retry', '' if confirmed else 'Reconciliação: lead não participa do grupo; vaga liberada com segurança para nova tentativa.')
                             store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} {'adicionado e confirmado pela reconciliação' if confirmed else 'não localizado no grupo; liberado para nova tentativa segura' }.")
                         if unresolved:
@@ -2937,7 +2998,7 @@ async def campaign_loop(store, cid, gateway):
                         continue
                 operation_session = group.get('creator') or names[0]
                 try:
-                    if group['channel_id'] and hasattr(gateway, 'member_count'):
+                    if group['channel_id'] and group['status'] != 'ready' and hasattr(gateway, 'member_count'):
                         await store.refresh_member_count(group, gateway)
                     if group['status'] == 'pending':
                         store.event(cid, f"Grupo {group['slot']}: iniciando criação ou vínculo do grupo no Telegram.")
@@ -2990,6 +3051,8 @@ async def campaign_loop(store, cid, gateway):
                             store.event(cid, f"Grupo {group['slot']}: conteúdo de aquecimento enviado.")
                             worked = True
                     elif group['status'] == 'ready':
+                        if reconciling_only:
+                            continue
                         waits = {item['name']: item for item in session_wait_details(data_dir, names)}
                         loaded = getattr(gateway, 'sessions', {name: True for name in names})
                         available_names = [name for name in names if name not in waits and name in loaded]
@@ -3004,7 +3067,11 @@ async def campaign_loop(store, cid, gateway):
                             await wait(max(1, min(60, next_wait - time.time())) if next_wait else 60)
                             continue
                         if hasattr(gateway, 'prepare_sources'):
-                            await gateway.prepare_sources(store, cid, available_names)
+                            store.event_recent(cid, 'Preparando as referências da origem. Contas disponíveis poderão continuar mesmo se a coleta inicial demorar.', seconds=60)
+                            try:
+                                await asyncio.wait_for(gateway.prepare_sources(store, cid, available_names), timeout=SOURCE_PREPARATION_TIMEOUT)
+                            except TimeoutError:
+                                store.event_recent(cid, 'A coleta inicial continuará do ponto salvo. Iniciando as contas disponíveis sem aguardar a coleta completa.', seconds=60)
                         expired = expired_session_waits(data_dir, names)
                         if expired:
                             store.event_once(cid, 'Espera de spam/flood encerrada para: ' + ', '.join(expired) + '. A tarefa continua ativa e está testando estas sessões novamente agora.')

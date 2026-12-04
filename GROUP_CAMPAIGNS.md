@@ -49,3 +49,5 @@ Uma origem inválida fica temporariamente suspensa para a conta que falhou; cont
 Os convites de contas diferentes podem executar simultaneamente; a fila de operações é mantida por conta para evitar sobreposição da mesma sessão entre tarefas.
 
 Consultas de identidade pendentes adiam apenas o contato por um prazo persistido; a conta pode seguir para outros contatos. Referências já disponíveis têm prioridade sobre consultas sem solução. A coleta pode liberar o convite assim que a página com o ID esperado for salva. Repetir o mesmo hash não apaga rejeições anteriores, e uma referência nova limpa apenas a tentativa da conta que a atualizou.
+
+Quando todos os contatos selecionados já têm histórico e restam apenas resultados incertos, a interface informa “Verificando resultados” e a tarefa reconcilia o histórico. O ciclo diário renovar não apaga a deduplicação nem libera reenvios incertos. A verificação usa primeiro a conta que enviou o convite. Contagens de grupos e preparação da origem têm um prazo total para não impedir o início das adições disponíveis; uma coleta usa apenas a fila da conta escolhida.
