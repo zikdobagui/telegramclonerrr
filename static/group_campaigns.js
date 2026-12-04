@@ -168,6 +168,9 @@
     }
     function eventTone(message) {
         const text = String(message || '').toLocaleLowerCase('pt-BR');
+        if (/^executor da tarefa iniciado|^tarefa iniciada com/.test(text)) return 'info';
+        if (/origem precisa de correção/.test(text)) return 'warning';
+        if (/coleta da origem concluída/.test(text)) return 'success';
         if (/não confirmado|não adicionado|não foi possível|erro|rejeitad|spam|flood|indisponível|falha|inválid|desativad/.test(text)) return 'warning';
         if (/congelad/.test(text)) return 'warning';
         if (/aguardando|meta diária|intervalo|espera|pendente/.test(text)) return 'waiting';

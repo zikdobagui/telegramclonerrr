@@ -39,3 +39,11 @@ O teste opcional `python tests/browser_group_campaigns.py` usa Playwright/Chromi
 - `AuthKeyDuplicatedError`, sessão revogada, expirada ou não autorizada são falhas da conta, não evidências de queda do grupo. A sessão entra em espera de 5 minutos para nova consulta, e precisa ser reconectada quando a autorização foi invalidada. No caso de chave duplicada, interrompa o uso simultâneo do mesmo arquivo de sessão em servidores diferentes. Outras sessões disponíveis continuam.
 - Convite expirado, falta de permissão e acesso privado exigem revisão de acesso. Não comprovam exclusão ou banimento do grupo. O painel distingue essa revisão de uma falha de operação e não afirma queda sem comprovação.
 - Grupos salvos com falso erro de autorização são recuperados preservando identidade, histórico e metas. O motivo anterior fica registrado nos eventos.
+
+### Origem e distribuição entre contas
+
+A coletora atualiza os usernames públicos e salva hashes vinculados à própria sessão. Todas as contas selecionadas podem reservar contatos: cada uma resolve o username ou consulta a origem para obter sua própria referência. Hashes da coletora não são distribuídos para outras contas. Contatos sem username podem exigir acesso da própria conta ao grupo de origem.
+
+Uma origem inválida fica temporariamente suspensa para a conta que falhou; contatos de outras origens continuam. O diagnóstico mostra o endereço que precisa de correção. Se o arquivo guardar `source_group_id`, um username antigo pode ser recuperado pelo ID exato no cache ou nos diálogos da própria conta, sem reutilizar o hash de grupo de outra sessão. A importação preserva esses metadados também quando estão apenas no cabeçalho do JSON.
+
+Os convites de contas diferentes podem executar simultaneamente; a fila de operações é mantida por conta para evitar sobreposição da mesma sessão entre tarefas.

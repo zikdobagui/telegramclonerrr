@@ -50,3 +50,27 @@ class ConnectionPoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(loop is self.pool.loop for loop in loops))
         await first.close()
         await second.close()
+
+    async def test_different_accounts_execute_invites_concurrently(self):
+        active = 0
+        peak = 0
+        ready = asyncio.Event()
+        class Gateway:
+            sessions = {'one': {}, 'two': {}}
+            async def invite(self, group, name):
+                nonlocal active, peak
+                active += 1
+                peak = max(peak, active)
+                if active == 2:
+                    ready.set()
+                await asyncio.wait_for(ready.wait(), timeout=1)
+                active -= 1
+                return name
+            async def close(self):
+                pass
+        gateway = self.pool.attach(Gateway())
+        try:
+            self.assertEqual(await asyncio.gather(gateway.invite({}, 'one'), gateway.invite({}, 'two')), ['one', 'two'])
+            self.assertEqual(peak, 2)
+        finally:
+            await gateway.close()
