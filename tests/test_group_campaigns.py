@@ -256,6 +256,10 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(client.get_participants.await_count, len(names))
                 self.assertTrue(any('coleta da origem concluída' in event['message']
                                     for event in store.snapshot()['campaigns'][0]['events']))
+                audits = [event for event in store.snapshot()['campaigns'][0]['events'] if 'enviando convite ao Telegram' in event['message']]
+                self.assertTrue(audits)
+                self.assertEqual(audits[0]['context']['session'], 'collector' if 'collector' in audits[0]['message'] else 'other')
+                self.assertTrue(audits[0]['context']['contact_name'])
                 client.get_entity.assert_not_awaited()
         finally:
             pool.loop.call_soon_threadsafe(pool.loop.stop)
@@ -1471,6 +1475,22 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual(result['payload']['id'], 124)
         other = self.store.claim(cid, groups[1]['id'], session_name='two.session')
         self.assertEqual(other['payload']['id'], 123)
+
+    def test_log_events_include_contact_and_group_names_in_snapshot_and_stream_format(self):
+        cid, groups = self.task()
+        self.store.import_leads('named.json', json.dumps([{'id': 123, 'first_name': 'Maria',
+            'last_name': 'Silva', 'username': 'maria_silva'}]).encode(), cid=cid)
+        delivery = self.store.claim(cid, groups[0]['id'], session_name='one.session')
+        self.store.event(cid, f"Grupo {groups[0]['slot']}: sessão one.session · lead #{delivery['lead_id']}: adicionado e confirmado.")
+        task = next(task for task in self.store.snapshot()['campaigns'] if task['id'] == cid)
+        event = task['events'][0]
+        self.assertEqual(event['context']['contact_name'], 'Maria Silva')
+        self.assertEqual(event['context']['group_name'], groups[0]['title'])
+        self.assertEqual(event['context']['session'], 'one.session')
+        self.assertEqual(event['context']['username'], 'maria_silva')
+        with self.store.db() as conn:
+            streamed = self.store.present_events(conn, conn.execute('SELECT * FROM events WHERE id=?', (event['id'],)))
+        self.assertEqual(streamed[0]['context'], event['context'])
 
     def test_source_metadata_is_inherited_from_json_header(self):
         cid, groups = self.task()

@@ -423,3 +423,14 @@ body #comingSoon.gc-workspace .gc-task .gc-log p {font-family:inherit;font-size:
 #comingSoon .gc-log-stats .waiting {color:#38bdf8;}
 #comingSoon .gc-log-stats small {margin-left:auto;color:#94a3b8;}
 @media(max-width:680px) {body #comingSoon.gc-workspace .gc-task .gc-log {grid-template-columns:1fr;gap:10px;padding:12px;}#comingSoon .gc-log-meta {flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;}#comingSoon .gc-log-stats small {width:100%;margin-left:0;}}
+
+#comingSoon .gc-log-result {display:flex;flex-direction:column;gap:6px;margin-top:12px;padding:14px 16px;border:1px solid rgba(148,163,184,.2);border-radius:10px;background:rgba(148,163,184,.04);}
+#comingSoon .gc-log-result strong {font-size:15px;color:#e2e8f0;}
+#comingSoon .gc-log-result span {font-size:12px;line-height:1.6;color:#94a3b8;}
+#comingSoon .gc-log-result.has-success {border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.06);}
+#comingSoon .gc-log-result.has-success strong {color:#6ee7b7;}
+#comingSoon .gc-log-person {display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;margin-bottom:5px;overflow-wrap:anywhere;}
+#comingSoon .gc-log-person strong {font-size:15px;color:#f1f5f9;}
+#comingSoon .gc-log-person span {font-size:12px;color:#94a3b8;}
+#comingSoon .gc-log-destination {display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:7px;color:#b3bdcd;font-size:12px;overflow-wrap:anywhere;}
+body #comingSoon.gc-workspace .gc-task .gc-log.success .gc-log-title {color:#6ee7b7;font-weight:650;}

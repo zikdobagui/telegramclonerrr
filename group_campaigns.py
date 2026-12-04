@@ -11,12 +11,29 @@ import sqlite3
 import threading
 import time
 from contextlib import AsyncExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from functools import wraps
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 
 BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
 SOURCE_PAGE_INTERVAL = 2
+INVITE_LOG_CONTEXT = ContextVar('campaign_invite_log_context', default=None)
+
+
+def contextual_invite(function):
+    @wraps(function)
+    async def wrapped(self, group, name, payload, reserve_identity):
+        context = {'slot': group.get('slot'), 'session': name,
+                   'lead_id': getattr(reserve_identity, 'lead_id', None)}
+        token = INVITE_LOG_CONTEXT.set(context)
+        try:
+            return await function(self, group, name, payload, reserve_identity)
+        finally:
+            INVITE_LOG_CONTEXT.reset(token)
+    return wrapped
+
 
 
 def brasilia_time(value, fmt='%d/%m/%Y %H:%M'):
@@ -518,6 +535,9 @@ class CampaignStore:
             with self.db() as conn:
                 conn.execute('UPDATE deliveries SET resolved_hash=?,session_name=? WHERE id=?', (str(user.access_hash), name, did))
         reserve.record_reference = reference
+        with self.db() as conn:
+            row = conn.execute('SELECT lead_id FROM deliveries WHERE id=?', (did,)).fetchone()
+        reserve.lead_id = row['lead_id'] if row else None
         return reserve
 
     @contextmanager
@@ -1523,6 +1543,40 @@ class CampaignStore:
             conn.execute("UPDATE group_deletions SET status='unknown' WHERE status='pending'")
             conn.execute("UPDATE groups SET status='error',error='Exclusão interrompida sem confirmação. Confira o grupo no Telegram.' WHERE id IN (SELECT group_id FROM group_deletions WHERE status='unknown') AND current=1")
 
+    def present_events(self, conn, events, cid=None):
+        """Attach display names to old and new logs without changing their evidence."""
+        events = [dict(event) for event in events]
+        ids = {int(match[1]) for event in events
+               if (match := re.search(r'\blead #(\d+)', event['message'], re.I))}
+        leads = {}
+        if ids:
+            slots = ','.join('?' * len(ids))
+            leads = {row['id']: json.loads(row['payload']) for row in conn.execute(
+                f'SELECT id,payload FROM leads WHERE id IN ({slots})', tuple(ids))}
+        campaigns = {event.get('campaign_id', cid) for event in events}
+        groups = {}
+        for campaign in campaigns:
+            groups.update({(campaign, row['slot']): row['title'] for row in conn.execute(
+                'SELECT slot,title FROM groups WHERE campaign_id=? ORDER BY current ASC,id ASC', (campaign,))})
+        for event in events:
+            raw = event['message']
+            lead = re.search(r'\blead #(\d+)', raw, re.I)
+            group = re.search(r'Grupo (\d+)', raw)
+            account = re.search(r'sessão ([^ :·;]+)', raw, re.I)
+            payload = leads.get(int(lead[1]), {}) if lead else {}
+            display_name = ' '.join(str(payload.get(key) or '').strip() for key in ('first_name', 'last_name')).strip()
+            username = str(payload.get('username') or '').lstrip('@')
+            context = {}
+            if lead:
+                context.update(contact_name=display_name or ('@' + username if username else f'Contato #{payload.get("id") or lead[1]}'),
+                               username=username, lead_id=int(lead[1]))
+            if group:
+                context['group_name'] = groups.get((event.get('campaign_id', cid), int(group[1])), f'Grupo {group[1]}')
+            if account:
+                context['session'] = account[1]
+            event['context'] = context
+        return events
+
     def snapshot(self):
         with self.db() as conn:
             ids = [row[0] for row in conn.execute('SELECT id FROM campaigns ORDER BY id DESC')]
@@ -1539,7 +1593,7 @@ class CampaignStore:
                 task['session_waits'] = session_wait_details(os.path.dirname(self.path), task['settings'].get('sessions', []))
                 cleared = conn.execute('SELECT through_id FROM log_clears WHERE campaign_id=?', (cid,)).fetchone()
                 task['logs_cleared_through'] = cleared['through_id'] if cleared else 0
-                task['events'] = [dict(row) for row in conn.execute('SELECT id,message,created FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 500', (cid, task['logs_cleared_through']))]
+                task['events'] = self.present_events(conn, conn.execute('SELECT id,message,created FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 500', (cid, task['logs_cleared_through'])), cid)
                 task['counts'] = self._delivery_counts(conn, cid)
                 task['active_sessions'] = [row['session_name'] for row in conn.execute("SELECT DISTINCT session_name FROM deliveries WHERE campaign_id=? AND status='sending' AND session_name IS NOT NULL", (cid,))]
                 for group in task['groups']:
@@ -2249,6 +2303,7 @@ class TelegramCampaignGateway:
             ) from error
         raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta.')
 
+    @contextual_invite
     async def invite(self, group, name, payload, reserve_identity):
         from telethon.tl.functions.channels import InviteToChannelRequest, GetParticipantRequest
         from telethon.tl.types import InputUser
@@ -2715,7 +2770,12 @@ async def campaign_loop(store, cid, gateway):
     settings = store.get(cid)['settings']
     names = settings['sessions']
     if isinstance(getattr(gateway, '_gateway', gateway), TelegramCampaignGateway):
-        gateway.audit = lambda message: store.event(cid, message)
+        def audit(message):
+            context = INVITE_LOG_CONTEXT.get()
+            if context and context.get('lead_id') and context.get('slot'):
+                message = f'Grupo {context["slot"]}: sessão {context["session"]} · lead #{context["lead_id"]}: {message}'
+            store.event(cid, message)
+        gateway.audit = audit
         gateway.persist_group = lambda gid, **values: store.group_update(gid, **values)
         gateway.persist_lead_reference = lambda session_name, telegram_id, access_hash: store.update_lead_access_hash(
             cid, session_name, telegram_id, access_hash)
@@ -3260,6 +3320,10 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 with store.db() as conn:
                     rows = [dict(row) for row in conn.execute(
                         'SELECT e.id,e.campaign_id,e.message,e.created,COALESCE(c.through_id,0) AS logs_cleared_through FROM events e LEFT JOIN log_clears c ON c.campaign_id=e.campaign_id WHERE e.id>? ORDER BY e.id LIMIT 500', (cursor,))]
+                    rows = store.present_events(conn, rows)
+                    latest = {row['campaign_id']: row for row in rows}
+                    for campaign, row in latest.items():
+                        row['task_counts'] = store._delivery_counts(conn, campaign)
                 if rows:
                     cursor = rows[-1]['id']
                     yield f'id: {cursor}\ndata: {json.dumps(rows, ensure_ascii=False)}\n\n'

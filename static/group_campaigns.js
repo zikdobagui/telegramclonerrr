@@ -16,6 +16,8 @@
     let logStream = null;
     let streamState = 'connecting';
     const liveEvents = new Map();
+    const sessionLabels = new Map();
+    const taskLogCounts = new Map();
     const logFilters = new Map();
     const logCutoffs = new Map();
     const oldExecutorSummary = /^Grupo \d+: (?:executor ativo ·|execução simultânea iniciada com|rodada encerrada sem novos envios\.)/;
@@ -33,7 +35,7 @@
         if (!history) return;
         const list = history.querySelector('.gc-live-content');
         const scroll = list.querySelector('.gc-log-list')?.scrollTop || 0;
-        list.innerHTML = renderHistory(liveEvents.get(id) || [], logFilters.get(id));
+        list.innerHTML = renderHistory(liveEvents.get(id) || [], logFilters.get(id), taskLogCounts.get(id));
         const next = list.querySelector('.gc-log-list');
         if (next) next.scrollTop = scroll;
         history.querySelector('.gc-log-count').textContent = (liveEvents.get(id) || []).length;
@@ -53,6 +55,7 @@
         logStream.onmessage = message => {
             const rows = JSON.parse(message.data);
             const ids = new Set(rows.map(row => row.campaign_id));
+            for (const row of rows) if (row.task_counts) taskLogCounts.set(row.campaign_id, row.task_counts);
             for (const id of ids) {
                 rememberEvents(id, rows.filter(row => row.campaign_id === id));
                 updateLogs(id);
@@ -177,36 +180,73 @@
         if (/adicionado|sucesso|iniciado|confirmad/.test(text)) return 'success';
         return 'info';
     }
-    function renderHistory(events = [], filter = {}) {
-        const tones = {success:'Sucesso', warning:'Atenção', waiting:'Espera', info:'Etapa'};
-        const query = String(filter.query || '').toLocaleLowerCase('pt-BR');
-        const shown = events.filter(event => (!filter.tone || eventTone(event.message) === filter.tone) && String(event.message).toLocaleLowerCase('pt-BR').includes(query));
-        if (!shown.length) return '<p class="gc-log-empty">Nenhum evento para exibir. Novas etapas aparecem automaticamente.</p>';
-        const readable = message => String(message || '')
-            .replace(/Executor da tarefa iniciado: (\d+) sessão\(ões\) configurada\(s\)\..*/, 'Tarefa iniciada. Preparando grupos e sessões.')
-            .replace(/Tarefa iniciada com (\d+) sessão\(ões\) válida\(s\)\. O executor está ativo; acompanhe abaixo a próxima ação ou o motivo da espera\./, 'Execução iniciada com $1 sessões válidas. Acompanhe os próximos resultados aqui.')
-            .replace(/Grupo (\d+): sessão ([^ ]+) · lead #([\w-]+): iniciando adição simultânea\./, 'Grupo $1 · sessão $2: enviando contato #$3.')
-            .replace(/Grupo (\d+): sessão ([^ ]+) · lead #([\w-]+): adicionado e confirmado\./, 'Grupo $1 · sessão $2: contato #$3 adicionado com confirmação.')
-            .replace(/Grupo (\d+): sessão ([^ ]+) · lead #([\w-]+): ignorado por duplicidade\./, 'Grupo $1 · sessão $2: contato #$3 já estava no grupo; pulado.')
-            .replace(/Grupo (\d+): sessão ([^ ]+) · lead #([\w-]+): não adicionado pelo Telegram\./, 'Grupo $1 · sessão $2: Telegram recusou o contato #$3; outra sessão poderá tentar.')
-            .replace(/Grupo (\d+): sessão ([^ ]+) · lead #([\w-]+): sessão em espera até (.+?)\. O contato foi preservado; outras sessões continuam\./, 'Grupo $1 · sessão $2: limite temporário do Telegram até $4. Contato preservado; outras sessões continuam.')
-            .replace(/Todas as sessões desta tarefa estão indisponíveis\..*?(?=\s(?:[^|]+: indisponível até|[^|]+: não carregada)|$)/, 'Todas as sessões selecionadas estão em espera ou indisponíveis. A tarefa vai retomar quando alguma puder ser usada.')
-            .replace(/\s+\|\s+[^|]+: (?:indisponível até|não carregada ou inválida).*/g, '');
-        const dateOptions = {timeZone:'America/Sao_Paulo', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false};
-        const counts = shown.reduce((counts, event) => {
-            const tone = eventTone(event.message);
-            counts[tone] = (counts[tone] || 0) + 1;
-            return counts;
-        }, {});
-        const summary = `<div class="gc-log-stats" aria-label="Resumo da atividade filtrada">${Object.entries(tones).map(([tone, label]) => `<span class="${tone}"><strong>${counts[tone] || 0}</strong> ${label}</span>`).join('')}<small>${shown.length} registros exibidos</small></div>`;
-        return summary + `<div class="gc-log-list" role="log" aria-label="Eventos da tarefa">${shown.map(event => {
-            const raw = String(event.message || '');
-            const reference = /referência indisponível nesta sessão/.test(raw);
+    function describeEvent(event) {
+        const raw = String(event.message || '');
+        const context = event.context || {};
+        let title = raw, note = '', outcome = '', tone = eventTone(raw);
+        if (/adicionado e confirmado|adicionado com confirmação|lead #\d+ adicionado \(/i.test(raw)) {
+            title = 'Adição confirmada'; note = 'O Telegram confirmou a participação deste contato no grupo.'; outcome = 'added'; tone = 'success';
+        } else if (/não confirmado|sem confirmação|não foi possível confirmar|participação ainda não confirmada/i.test(raw)) {
+            title = 'Resultado ainda não confirmado'; note = 'O convite precisa de verificação. Ainda não conta como adição concluída.'; outcome = 'unknown'; tone = 'warning';
+        } else if (/ignorado por duplicidade|já estava no grupo/i.test(raw)) {
+            title = 'Contato ignorado por duplicidade'; note = 'Nenhuma nova adição foi contabilizada.'; outcome = 'skipped'; tone = 'info';
+        } else if (/não adicionado pelo Telegram|Telegram não permitiu adicionar/i.test(raw)) {
+            title = 'Contato não adicionado'; note = 'O Telegram não permitiu esta adição.'; outcome = 'failed'; tone = 'warning';
+        } else if (/referência indisponível nesta sessão/i.test(raw)) {
             const attempts = raw.match(/(\d+)\/(\d+) sessões tentadas/);
-            const title = reference ? 'Referência do contato indisponível nesta conta' : readable(raw);
-            const context = reference ? raw.split('referência indisponível')[0].replace(/[ ·:–-]+$/, '') : '';
-            const note = reference ? `${attempts ? `Contas tentadas: ${attempts[1]} de ${attempts[2]}. ` : ''}Contato preservado para a próxima tentativa.` : '';
-            return `<article class="gc-log ${eventTone(raw)}"><div class="gc-log-meta"><span class="gc-log-level">${tones[eventTone(raw)]}</span><time datetime="${esc(new Date(event.created * 1000).toISOString())}" title="Horário de Brasília">${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT</time></div><div class="gc-log-body">${context ? `<span class="gc-log-context">${esc(context)}</span>` : ''}<p>${esc(title)}</p>${note ? `<span class="gc-log-note">${esc(note)}</span>` : ''}${reference || title !== raw ? `<details class="gc-log-detail"><summary>Detalhes técnicos</summary><pre>${esc(raw)}</pre></details>` : ''}</div></article>`;
+            title = 'Buscando uma referência válida para este contato';
+            note = `${attempts ? `Contas tentadas: ${attempts[1]} de ${attempts[2]}. ` : ''}Contato preservado para a próxima tentativa.`;
+            tone = 'warning';
+        } else if (/username não retornou|username ausente|atualizando o username|validando o ID exportado|hash exportado não foi aceito/i.test(raw)) {
+            title = 'Atualizando os dados do contato'; note = 'Buscando uma referência válida antes de enviar o convite.'; tone = 'waiting';
+        } else if (/intervalo individual de (\d+)s/i.test(raw)) {
+            title = 'Conta em intervalo'; note = `Próxima tentativa desta conta em ${raw.match(/intervalo individual de (\d+)s/i)[1]} segundos.`; tone = 'waiting';
+        } else if (/iniciando adição simultânea|iniciando adição do lead|conectando ao grupo e resolvendo/i.test(raw)) {
+            title = 'Preparando a adição'; note = 'Verificando o contato e o acesso ao grupo.'; tone = 'info';
+        } else if (/verificando se o lead já participa|conferindo a participação/i.test(raw)) {
+            title = 'Verificando a participação no grupo'; note = 'Aguardando a confirmação do Telegram.'; tone = 'waiting';
+        } else if (/enviando convite ao Telegram/i.test(raw)) {
+            title = 'Enviando convite'; note = 'A adição será contabilizada após a confirmação.'; tone = 'waiting';
+        } else if (/coleta da origem aguardando liberação|coleta da origem aguardando a liberação/i.test(raw)) {
+            title = 'Coleta aguardando o Telegram'; note = 'O progresso foi salvo. A coleta continua quando o prazo de espera terminar.'; tone = 'waiting';
+        } else if (/coleta da origem em andamento/i.test(raw)) {
+            title = 'Atualizando os contatos da origem';
+            const progress = raw.match(/(\d+) membros (?:processados|já processados)/i);
+            note = progress ? `${progress[1]} membros processados. Os dados já coletados estão salvos.` : 'A coleta continua a partir da última página salva.';
+            tone = 'info';
+        } else if (/Origem precisa de correção|coleta da origem não concluída/i.test(raw)) {
+            title = 'Não foi possível atualizar esta origem'; note = 'Veja nos detalhes o grupo que precisa de atenção. As outras contas e origens podem continuar.'; tone = 'warning';
+        } else if (/^Executor da tarefa iniciado/i.test(raw)) {
+            title = 'Preparando grupos e contas'; tone = 'info';
+        } else if (/^Tarefa iniciada com (\d+)/i.test(raw)) {
+            title = `Tarefa iniciada com ${raw.match(/^Tarefa iniciada com (\d+)/i)[1]} contas disponíveis`; tone = 'info';
+        } else if (/coleta da origem concluída/i.test(raw)) {
+            title = 'Dados da origem atualizados'; note = 'Coleta concluída. Isso ainda não representa uma adição ao grupo.'; tone = 'info';
+        }
+        const session = context.session || raw.match(/sessão ([^ :·;]+)/i)?.[1];
+        const account = session ? (sessionLabels.get(session) || session.replace(/^Contas_55_/, 'Conta ').replace(/\.session$/, '')) : '';
+        const fields = [context.contact_name, context.username ? '@' + context.username.replace(/^@/, '') : '', context.group_name, account].filter(Boolean);
+        return {raw, title, note, outcome, tone, account, context, search: [raw, ...fields].join(' ').toLocaleLowerCase('pt-BR')};
+    }
+    function renderHistory(events = [], filter = {}, taskCounts = null) {
+        const query = String(filter.query || '').toLocaleLowerCase('pt-BR');
+        const shown = events.map(event => ({event, ...describeEvent(event)})).filter(item =>
+            (!filter.tone || (filter.tone === 'success' ? item.outcome === 'added' : item.tone === filter.tone)) && item.search.includes(query));
+        if (!shown.length) return '<p class="gc-log-empty">Nenhum evento para exibir. Novas etapas aparecem automaticamente.</p>';
+        const visibleConfirmed = new Set(shown.filter(item => item.outcome === 'added').map(item => item.context.lead_id ? `${item.context.group_name || ''}:${item.context.lead_id}` : item.event.id || item.raw)).size;
+        const confirmed = taskCounts ? Number(taskCounts.added || 0) : visibleConfirmed;
+        const pending = taskCounts ? Number(taskCounts.unknown || 0) : shown.filter(item => item.outcome === 'unknown').length;
+        const scope = taskCounts ? 'na tarefa' : query || filter.tone ? 'neste filtro' : 'neste histórico';
+        const summary = `<div class="gc-log-result ${confirmed ? 'has-success' : ''}"><strong>${confirmed ? `${confirmed} ${confirmed === 1 ? 'adição confirmada' : 'adições confirmadas'} ${scope}` : `Nenhuma adição confirmada ${scope}`}</strong><span>${pending ? `${pending} resultado(s) ainda sem confirmação. ` : ''}Somente “Adição confirmada” significa que deu certo.</span></div><div class="gc-log-stats"><small>${shown.length} registros exibidos · horário de Brasília</small></div>`;
+        const levels = {success:'Confirmado', warning:'Atenção', waiting:'Aguardando', info:'Etapa'};
+        const dateOptions = {timeZone:'America/Sao_Paulo', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false};
+        return summary + `<div class="gc-log-list" role="log" aria-label="Eventos da tarefa">${shown.map(item => {
+            const {event, context, account, raw, title, note, tone} = item;
+            const contact = context.contact_name || '';
+            const username = context.username ? '@' + context.username.replace(/^@/, '') : '';
+            const identity = contact ? `<div class="gc-log-person"><strong>${esc(contact)}</strong>${username && username !== contact ? `<span>${esc(username)}</span>` : ''}</div>` : '';
+            const destination = [context.group_name ? `Grupo: ${context.group_name}` : '', account ? `Conta: ${account}` : ''].filter(Boolean);
+            return `<article class="gc-log ${tone}"><div class="gc-log-meta"><span class="gc-log-level">${levels[tone]}</span><time datetime="${esc(new Date(event.created * 1000).toISOString())}">${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT</time></div><div class="gc-log-body">${identity}<p class="gc-log-title">${esc(title)}</p>${destination.length ? `<div class="gc-log-destination">${destination.map(value => `<span>${esc(value)}</span>`).join('')}</div>` : ''}${note ? `<span class="gc-log-note">${esc(note)}</span>` : ''}${title !== raw ? `<details class="gc-log-detail"><summary>Detalhes técnicos</summary><pre>${esc(raw)}</pre></details>` : ''}</div></article>`;
         }).join('')}</div>`;
     }
     function reveal(id) {
@@ -282,6 +322,7 @@
             const unavailable = s.active === false || (s.status && s.status !== 'active') || occupied.has(index) || occupied.has(s.session_name);
             const name = [s.first_name, s.last_name].filter(Boolean).join(' ').trim() || s.name || s.username || s.session_name || 'Sem nome';
             const phone = s.phone ? String(s.phone) : 'Telefone não informado';
+            sessionLabels.set(s.session_name, name === s.session_name ? (s.phone ? 'Conta ' + s.phone : name.replace(/^Contas_55_/, 'Conta ')) : name);
             return `<option data-name="${esc(name)}" data-phone="${esc(phone)}" value="${esc(s.session_name)}" ${unavailable ? 'disabled' : ''} ${selected.has(s.session_name) && !unavailable ? 'selected' : ''}>${esc(name)} · ${esc(phone)}${unavailable ? ' — indisponível' : ''}</option>`;
         }).join('');
         renderSessions();
@@ -368,6 +409,7 @@
                 const busy = (data.active_worker_ids || []).includes(task.id) || task.status === 'running';
                 const adminRepairBlocked = busy;
                 const counts = task.counts;
+                taskLogCounts.set(task.id, counts);
                 rememberEvents(task.id, task.events, task.logs_cleared_through || 0);
                 const perGroup = task.settings.limit_scope === 'group';
                 const dailyGoal = perGroup ? task.groups.reduce((sum, group) => sum + group.daily_limit, 0) : task.settings.daily_limit;
@@ -424,7 +466,7 @@
                             <button class="btn btn-primary" name="action" value="replace" ${busy ? 'disabled' : ''}>Substituir grupo</button><button class="btn btn-primary" name="action" value="replace-banned" ${busy ? 'disabled' : ''}>Trocar grupo banido</button><small>A troca afeta apenas este grupo da tarefa. O grupo anterior não será excluído do Telegram.</small></details>
                         </form>${ownershipControls(task, group, busy)}${deletionControls(task, group, busy)}</div>
                     </details>`).join('')}</div></details>
-                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><p class="gc-history-help">Resultados em horário de Brasília (BRT). Mais recentes primeiro.</p><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Concluídos'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id))}</div></details>
+                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><p class="gc-history-help">Resultados em horário de Brasília (BRT). Mais recentes primeiro.</p><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Adições confirmadas'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id), counts)}</div></details>
                     </div>
                     </details>
                 </section>`;
