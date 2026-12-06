@@ -208,7 +208,19 @@
         const raw = String(event.message || '');
         const context = event.context || {};
         let title = raw, note = '', outcome = '', tone = eventTone(raw);
-        if (/adicionado e confirmado|adicionado com confirmação|lead #\d+ adicionado \(/i.test(raw)) {
+        if (/^Grupo \d+: aguardando porque /i.test(raw)) {
+            title = /não há contatos disponíveis/i.test(raw) ? 'Sem contatos liberados para esta conta' : 'Grupo aguardando a próxima etapa';
+            note = 'Este é um resumo da fila do grupo. Resultados pendentes precisam de verificação antes de uma nova tentativa.';
+            tone = 'waiting';
+        } else if (/autorização indisponível durante a confirmação/i.test(raw)) {
+            title = 'Uma conta precisa ser reconectada';
+            note = 'A conta com falha de autorização será ignorada enquanto estiver indisponível. Outras contas podem continuar a verificação.';
+            tone = 'warning';
+        } else if (/consulta de confirmação indisponível/i.test(raw)) {
+            title = /TimeoutError/i.test(raw) ? 'A consulta de participação demorou demais' : 'Falha na consulta de participação';
+            note = 'Nenhuma adição foi confirmada nesta consulta. O motivo original está nos detalhes.';
+            tone = 'warning';
+        } else if (/adicionado e confirmado|adicionado com confirmação|lead #\d+ adicionado \(/i.test(raw)) {
             title = 'Adição confirmada'; note = 'O Telegram confirmou a participação deste contato no grupo.'; outcome = 'added'; tone = 'success';
         } else if (/não confirmado|sem confirmação|não foi possível confirmar|participação ainda não confirmada/i.test(raw)) {
             title = 'Resultado ainda não confirmado'; note = 'O convite precisa de verificação. Ainda não conta como adição concluída.'; outcome = 'unknown'; tone = 'warning';
@@ -245,7 +257,7 @@
         } else if (/verificando se o lead já participa|conferindo a participação/i.test(raw)) {
             title = 'Verificando a participação no grupo'; note = 'Aguardando a confirmação do Telegram.'; tone = 'waiting';
         } else if (/enviando convite ao Telegram/i.test(raw)) {
-            title = 'Enviando convite'; note = 'A adição será contabilizada após a confirmação.'; tone = 'waiting';
+            title = 'Solicitando adição ao grupo'; note = 'A adição será contabilizada após a confirmação.'; tone = 'waiting';
         } else if (/coleta da origem aguardando liberação|coleta da origem aguardando a liberação/i.test(raw)) {
             title = 'Coleta aguardando o Telegram'; note = 'O progresso foi salvo. A coleta continua quando o prazo de espera terminar.'; tone = 'waiting';
         } else if (/coleta da origem em andamento/i.test(raw)) {

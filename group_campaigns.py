@@ -1781,6 +1781,7 @@ class TelegramCampaignGateway:
         self.username_retry_at = {}
         self.confirmation_details = {}
         self.confirmation_member_pages = {}
+        self.confirmation_account_retry = {}
         self.source_reference_retry_at = {}
         self.source_reference_errors = {}
 
@@ -2505,7 +2506,7 @@ class TelegramCampaignGateway:
                 try:
                     return await is_member()
                 except Exception as check_error:
-                    raise InviteConfirmationError('Convite reenviado com referência atualizada; participação ainda não confirmada.') from check_error
+                    raise InviteConfirmationError(f'Convite reenviado com referência atualizada; participação ainda não confirmada. Motivo: {type(check_error).__name__}: {check_error}') from check_error
             if not transient_request(error):
                 raise
             # A lost response can still mean Telegram accepted the invitation.
@@ -2514,23 +2515,23 @@ class TelegramCampaignGateway:
                     return True
             except Exception:
                 pass
-            raise InviteConfirmationError('Resposta do convite perdida; participação ainda não confirmada.') from error
+            raise InviteConfirmationError(f'Resposta do convite perdida; participação ainda não confirmada. Motivo: {type(error).__name__}: {error}') from error
         if getattr(result, 'missing_invitees', []):
             return False
         audit(f'{prefix}: convite respondido; conferindo a participação no Telegram.')
         try:
             return await is_member()
         except Exception as error:
-            raise InviteConfirmationError('Convite enviado, mas não foi possível confirmar a participação.') from error
+            raise InviteConfirmationError(f'Convite enviado, mas não foi possível confirmar a participação. Motivo: {type(error).__name__}: {error}') from error
 
     def confirmation_detail(self, delivery_id):
         return self.confirmation_details.get(delivery_id, '')
 
     async def check_delivery(self, group, delivery):
         from telethon import utils
-        from telethon.tl.functions.channels import GetParticipantRequest
+        from telethon.tl.functions.channels import GetParticipantRequest, GetParticipantsRequest
         from telethon.tl.functions.contacts import ResolveUsernameRequest
-        from telethon.tl.types import InputUser, PeerUser, ChannelParticipantLeft, ChannelParticipantBanned
+        from telethon.tl.types import InputUser, PeerUser, ChannelParticipantLeft, ChannelParticipantBanned, ChannelParticipantsSearch
         from telethon.errors import UserNotParticipantError, UsernameNotOccupiedError, UsernameInvalidError
         raw_payload = delivery.get('lead_payload') or {}
         try:
@@ -2603,10 +2604,17 @@ class TelegramCampaignGateway:
                     # Reserve the interval before the request, including on
                     # timeout/failure, so the next delivery cannot repeat it.
                     scan['next_at'] = now + 60
-                    members = await client.get_participants(peer, limit=200, offset=scan['offset'])
-                    for member in members:
-                        scan['seen'][member.id] = now + 300
-                    scan['offset'] = scan['offset'] + len(members) if len(members) == 200 else 0
+                    page = await client(GetParticipantsRequest(
+                        channel=peer, filter=ChannelParticipantsSearch(''),
+                        offset=scan['offset'], limit=200, hash=0))
+                    for member in page.participants:
+                        if isinstance(member, ChannelParticipantLeft) or (
+                                isinstance(member, ChannelParticipantBanned) and member.left):
+                            continue
+                        member_id = getattr(member, 'user_id', None) or getattr(getattr(member, 'peer', None), 'user_id', None)
+                        if member_id:
+                            scan['seen'][member_id] = now + 300
+                    scan['offset'] = scan['offset'] + len(page.participants) if len(page.participants) == 200 else 0
                 if uid in scan['seen']:
                     return True
                 # A missing identity in a possibly hidden/partial list does
@@ -2641,12 +2649,20 @@ class TelegramCampaignGateway:
             start = rotations.get(key, 0) % len(candidates)
             candidates = candidates[start:] + candidates[:start]
         async def inspect_account(name):
+            def unavailable():
+                return session_wait_until(data_dir, name) or time.monotonic() < self.confirmation_account_retry.get(name, 0)
+            if unavailable():
+                raise ConfirmationAccountUnavailable()
             lock = self.operation_locks.setdefault(name, asyncio.Lock())
             try:
                 await asyncio.wait_for(lock.acquire(), timeout=.05)
             except TimeoutError:
                 raise ConfirmationAccountBusy() from None
             try:
+                # Other pending checks may have suspended this account while
+                # this coroutine was waiting for the same operation lock.
+                if unavailable():
+                    raise ConfirmationAccountUnavailable()
                 return await asyncio.wait_for(inspect(name), timeout=CONFIRMATION_ACCOUNT_TIMEOUT)
             finally:
                 lock.release()
@@ -2662,13 +2678,16 @@ class TelegramCampaignGateway:
             except ConfirmationAccountBusy:
                 self.confirmation_details[did] = 'Contas ocupadas com outras operações. A verificação será retomada quando uma conta ficar disponível.'
                 continue
+            except ConfirmationAccountUnavailable:
+                continue
             except Exception as error:
                 tried += 1
                 self.confirmation_details[did] = f'Não foi possível verificar a participação nesta rodada: {type(error).__name__}: {str(error)[:200]}. Nenhum convite foi reenviado.'
                 if session_auth_error(error):
                     if data_dir:
                         place_session_on_wait(data_dir, name, session_auth_error(error))
-                    audit(f'Sessão {name}: autorização indisponível durante a confirmação; reconecte esta conta. Outras contas disponíveis continuarão.')
+                    self.confirmation_account_retry[name] = time.monotonic() + 300
+                    audit(f'Sessão {name}: autorização indisponível durante a confirmação ({type(session_auth_error(error)).__name__}: {str(session_auth_error(error))[:180]}); reconecte esta conta. Outras contas disponíveis continuarão.')
                 elif frozen_account(error):
                     if data_dir:
                         mark_session_frozen(data_dir, name)
@@ -2678,7 +2697,9 @@ class TelegramCampaignGateway:
                         place_session_on_wait(data_dir, name, error)
                     audit(f'Sessão {name}: em espera do Telegram durante a confirmação; a conta respeitará o prazo e outra conta disponível poderá verificar o resultado.')
                 else:
-                    audit(f'Sessão {name}: consulta de confirmação indisponível ({type(error).__name__}); verificando por outra conta disponível.')
+                    if transient_request(error):
+                        self.confirmation_account_retry[name] = time.monotonic() + 30
+                    audit(f'Sessão {name}: consulta de confirmação indisponível ({type(error).__name__}: {str(error)[:200] or "prazo de resposta excedido"}); verificando por outra conta disponível.')
             if tried >= 3:
                 if candidates:
                     rotations[key] = (start + 3) % len(candidates)
@@ -2769,6 +2790,10 @@ class SharedCampaignGateway:
 
 
 class ConfirmationAccountBusy(Exception):
+    pass
+
+
+class ConfirmationAccountUnavailable(Exception):
     pass
 
 

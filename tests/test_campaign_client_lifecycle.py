@@ -149,18 +149,14 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_username_and_empty_member_list_do_not_prove_legacy_absence(self):
         from telethon.tl.types import User
         gateway = TelegramCampaignGateway({}, {'one': {}}, ())
-        client = AsyncMock(return_value=SimpleNamespace(users=[User(id=999, access_hash=789)]))
+        client = AsyncMock(side_effect=[SimpleNamespace(users=[User(id=999, access_hash=789)]), SimpleNamespace(participants=[])])
         client.get_input_entity.side_effect = ValueError('not cached')
-        class HiddenMembers(list):
-            total = 0
-        client.get_participants.return_value = HiddenMembers()
         gateway.peer = AsyncMock(return_value=(client, 'destination'))
         result = await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
             'id': 9, 'resolved_id': None, 'session_name': 'one',
             'lead_payload': {'id': 123, 'username': 'changed_user'}})
         self.assertIsNone(result)
-        client.assert_awaited_once()
-        self.assertEqual(type(client.await_args.args[0]).__name__, 'ResolveUsernameRequest')
+        self.assertEqual([type(call.args[0]).__name__ for call in client.await_args_list], ['ResolveUsernameRequest', 'GetParticipantsRequest'])
         self.assertIn('não corresponde', gateway.confirmation_detail(9))
 
     async def test_legacy_check_uses_only_hash_collected_for_the_checking_account(self):
@@ -180,9 +176,9 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         gateway = TelegramCampaignGateway({}, {'one': {}}, ())
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
-        client.get_participants.side_effect = [
-            [SimpleNamespace(id=uid) for uid in range(1, 201)],
-            [SimpleNamespace(id=201)]]
+        client.side_effect = [
+            SimpleNamespace(participants=[SimpleNamespace(user_id=uid) for uid in range(1, 201)]),
+            SimpleNamespace(participants=[SimpleNamespace(user_id=201)])]
         gateway.peer = AsyncMock(return_value=(client, 'destination'))
         group = {'id': 1, 'creator': 'one'}
         async def check(uid):
@@ -191,20 +187,61 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await check(123))
         self.assertIsNone(await check(201))
         self.assertTrue(await check(150))
-        client.get_participants.assert_awaited_once_with('destination', limit=200, offset=0)
+        client.assert_awaited_once()
+        self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantsRequest')
+        self.assertEqual((client.await_args.args[0].limit, client.await_args.args[0].offset), (200, 0))
         gateway.confirmation_member_pages[(1, 'one')]['next_at'] = 0
         self.assertTrue(await check(201))
-        self.assertEqual(client.get_participants.await_args.kwargs, {'limit': 200, 'offset': 200})
+        self.assertEqual((client.await_args.args[0].limit, client.await_args.args[0].offset), (200, 200))
         self.assertIsNone(await check(999))
-        self.assertEqual(client.get_participants.await_count, 2)
+        self.assertEqual(client.await_count, 2)
 
     async def test_failed_member_scan_is_not_repeated_for_every_pending_contact(self):
         gateway = TelegramCampaignGateway({}, {'one': {}}, ())
         client = AsyncMock()
         client.get_input_entity.side_effect = ValueError('not cached')
-        client.get_participants.side_effect = TimeoutError('slow group')
+        client.side_effect = TimeoutError('slow group')
         gateway.peer = AsyncMock(return_value=(client, 'destination'))
         for uid in (123, 456):
             self.assertIsNone(await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
                 'id': uid, 'session_name': 'one', 'lead_payload': {'id': uid}}))
-        self.assertEqual(client.get_participants.await_count, 1)
+        self.assertEqual(client.await_count, 1)
+
+    async def test_confirmation_paging_uses_real_telethon_client_api_without_network(self):
+        from telethon import TelegramClient
+        from telethon.sessions import MemorySession
+        from telethon.tl.types import InputChannel, ChannelParticipant
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        client = TelegramClient(MemorySession(), 123, 'test-only')
+        # Keep the real public client methods/signatures. Mock only transport.
+        client._call = AsyncMock(return_value=SimpleNamespace(
+            participants=[ChannelParticipant(123, datetime.now())]))
+        gateway.peer = AsyncMock(return_value=(client, InputChannel(42, 789)))
+        result = await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+            'id': 9, 'session_name': 'one', 'lead_payload': {'id': 123}})
+        self.assertTrue(result)
+        request = client._call.await_args.args[1]
+        self.assertEqual(type(request).__name__, 'GetParticipantsRequest')
+        self.assertEqual((request.channel.channel_id, request.offset, request.limit), (42, 0, 200))
+        self.assertFalse(client.is_connected())
+
+    async def test_auth_failure_is_not_repeated_by_concurrent_pending_checks(self):
+        import tempfile
+        from telethon.errors import AuthKeyUnregisteredError
+        with tempfile.TemporaryDirectory() as directory:
+            gateway = TelegramCampaignGateway({'data_dir': directory}, {'one': {}}, ())
+            gateway.peer = AsyncMock(side_effect=AuthKeyUnregisteredError(None))
+            results = await asyncio.gather(*(gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+                'id': uid, 'session_name': 'one', 'lead_payload': {'id': uid}}) for uid in (123, 456, 789)))
+            self.assertEqual(results, [None, None, None])
+            self.assertEqual(gateway.peer.await_count, 1)
+
+    async def test_page_users_without_matching_participants_are_not_confirmation(self):
+        from telethon.tl.types import User, ChannelParticipantLeft, PeerUser
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        client = AsyncMock(return_value=SimpleNamespace(
+            users=[User(id=123, access_hash=789)], participants=[ChannelParticipantLeft(PeerUser(123))]))
+        client.get_input_entity.side_effect = ValueError('not cached')
+        gateway.peer = AsyncMock(return_value=(client, 'destination'))
+        self.assertIsNone(await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+            'id': 9, 'session_name': 'one', 'lead_payload': {'id': 123}}))
