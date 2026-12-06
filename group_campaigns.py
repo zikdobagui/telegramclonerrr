@@ -20,8 +20,8 @@ from zoneinfo import ZoneInfo
 BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
 SOURCE_PAGE_INTERVAL = 2
 GROUP_MONITOR_TIMEOUT = 3
-CONFIRMATION_TIMEOUT = 12
-CONFIRMATION_ACCOUNT_TIMEOUT = 3
+CONFIRMATION_TIMEOUT = 35
+CONFIRMATION_ACCOUNT_TIMEOUT = 10
 SOURCE_PREPARATION_TIMEOUT = 10
 INVITE_LOG_CONTEXT = ContextVar('campaign_invite_log_context', default=None)
 
@@ -1757,31 +1757,38 @@ class TelegramCampaignGateway:
 
     async def client(self, name):
         async with self.client_locks.setdefault(name, asyncio.Lock()):
-            try:
-                return await self._connect_client(name)
-            except Exception as error:
-                if session_auth_error(error) is not None:
-                    session_auth_error(error).session_name = name
-                client = self.clients.pop(name, None)
-                if client:
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-                raise
+            return await self._connect_client(name)
 
     async def _connect_client(self, name):
-        if name not in self.clients:
-            from telethon import TelegramClient
-            info = self.sessions[name]
-            client = TelegramClient(os.path.join(self.paths['sessions_dir'], name),
-                                    info.get('api_id') or self.api[0], info.get('api_hash') or self.api[1],
-                                    flood_sleep_threshold=0, request_retries=0, raise_last_call_error=True)
+        client = self.clients.get(name)
+        try:
+            if client is None:
+                from telethon import TelegramClient
+                info = self.sessions[name]
+                client = TelegramClient(os.path.join(self.paths['sessions_dir'], name),
+                                        info.get('api_id') or self.api[0], info.get('api_hash') or self.api[1],
+                                        flood_sleep_threshold=0, request_retries=0, raise_last_call_error=True)
+                needs_connection = True
+            else:
+                needs_connection = not client.is_connected()
+            if needs_connection:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise ValueError(f'Sessão {name} não autorizada')
+            # Publish only after connection and authorization have completed.
             self.clients[name] = client
-            await client.connect()
-            if not await client.is_user_authorized():
-                raise ValueError(f'Sessão {name} não autorizada')
-        return self.clients[name]
+            return client
+        except BaseException as error:
+            if session_auth_error(error) is not None:
+                session_auth_error(error).session_name = name
+            if self.clients.get(name) is client:
+                self.clients.pop(name, None)
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5)
+                except (Exception, asyncio.CancelledError):
+                    logging.getLogger(__name__).warning('Limpeza da conexão interrompida para a sessão %s; cliente removido do pool.', name)
+            raise
 
     async def resolve(self, client, reference):
         from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
@@ -1907,6 +1914,8 @@ class TelegramCampaignGateway:
                 owner, owner_peer = await self.peer(group, group['creator'])
                 result = await owner(ExportChatInviteRequest(peer=owner_peer))
             except Exception as error:
+                if transient_request(error) or session_auth_error(error) or session_restriction(error) or frozen_account(error):
+                    raise
                 raise GroupAccessError(f'Não foi possível renovar o convite pela sessão criadora ({type(error).__name__}). Confira o acesso e a permissão de gerar convites nesta conta.') from error
             if not getattr(result, 'link', None):
                 raise ValueError('O Telegram não retornou um novo convite para este grupo.')
@@ -1918,6 +1927,27 @@ class TelegramCampaignGateway:
                 f"Grupo {group['slot']}: convite expirado ou indisponível renovado pela sessão criadora. O mesmo grupo foi preservado.")
             return result.link
 
+    async def cached_group_membership(self, client, group):
+        """Use this account's existing membership even when an invite link expired."""
+        from telethon import utils
+        from telethon.tl.types import PeerChannel, ChannelParticipant, ChannelParticipantSelf, ChannelParticipantAdmin, ChannelParticipantCreator
+        from telethon.tl.functions.channels import GetParticipantRequest
+        try:
+            cached = await client.get_input_entity(PeerChannel(int(group['channel_id'])))
+            peer = utils.get_input_channel(cached)
+            if int(peer.channel_id) != int(group['channel_id']):
+                return None
+            result = await client(GetParticipantRequest(peer, 'me'))
+            if isinstance(result.participant, (ChannelParticipant, ChannelParticipantSelf, ChannelParticipantAdmin, ChannelParticipantCreator)):
+                return peer
+        except Exception as error:
+            if transient_request(error) or session_auth_error(error) or session_restriction(error) or frozen_account(error):
+                raise
+            if not isinstance(error, (ValueError, TypeError, KeyError)) and type(error).__name__ not in {
+                'UserNotParticipantError', 'ChannelPrivateError', 'ChannelInvalidError', 'ChatAdminRequiredError', 'ParticipantIdInvalidError'}:
+                raise
+        return None
+
     async def peer(self, group, name):
         from telethon.tl.types import InputChannel
         key = (group['id'], name)
@@ -1926,6 +1956,10 @@ class TelegramCampaignGateway:
             if name == group['creator']:
                 self.peers[key] = InputChannel(int(group['channel_id']), int(group['access_hash']))
             else:
+                existing = await self.cached_group_membership(client, group)
+                if existing is not None:
+                    self.peers[key] = existing
+                    return client, existing
                 reference = self.invite_links.get(group['id']) or group['invite'] or group['reference']
                 try:
                     if not reference:
@@ -2505,18 +2539,32 @@ class TelegramCampaignGateway:
             start = rotations.get(key, 0) % len(candidates)
             candidates = candidates[start:] + candidates[:start]
         async def inspect_account(name):
-            async with self.operation_locks.setdefault(name, asyncio.Lock()):
-                return await inspect(name)
+            lock = self.operation_locks.setdefault(name, asyncio.Lock())
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=.05)
+            except TimeoutError:
+                raise ConfirmationAccountBusy() from None
+            try:
+                return await asyncio.wait_for(inspect(name), timeout=CONFIRMATION_ACCOUNT_TIMEOUT)
+            finally:
+                lock.release()
 
         tried = 0
         for name in candidates:
-            tried += 1
             try:
-                result = await asyncio.wait_for(inspect_account(name), timeout=CONFIRMATION_ACCOUNT_TIMEOUT)
+                result = await inspect_account(name)
+                tried += 1
                 if result is not None:
                     return result
+            except ConfirmationAccountBusy:
+                continue
             except Exception as error:
-                if frozen_account(error):
+                tried += 1
+                if session_auth_error(error):
+                    if data_dir:
+                        place_session_on_wait(data_dir, name, session_auth_error(error))
+                    audit(f'Sessão {name}: autorização indisponível durante a confirmação; reconecte esta conta. Outras contas disponíveis continuarão.')
+                elif frozen_account(error):
                     if data_dir:
                         mark_session_frozen(data_dir, name)
                     audit(f'Sessão {name}: congelada pelo Telegram durante a confirmação; outra sessão verificará o mesmo grupo sem reenviar o convite.')
@@ -2613,6 +2661,10 @@ class SharedCampaignGateway:
                 self._pool.execute(self._gateway, name, args, kwargs), self._pool.loop)
             return await asyncio.wrap_future(future)
         return invoke
+
+
+class ConfirmationAccountBusy(Exception):
+    pass
 
 
 class GroupAccessError(ValueError):
@@ -2765,7 +2817,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
             try:
                 added = await asyncio.wait_for(gateway.invite(group, name, delivery['payload'], reservation), timeout=120)
             except Exception as error:
-                if isinstance(error, TimeoutError) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
+                if transient_request(error) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
                     error = SourceLookupPendingError('Consulta interrompida antes do envio do convite. Contato adiado; seguindo para outros contatos.', 30)
                 if frozen_account(error):
                     mark_session_frozen(data_dir, name)

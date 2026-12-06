@@ -1,4 +1,4 @@
-const CACHE_NAME = 'telegram-automation-dark-20261115';
+const CACHE_NAME = 'tg-auto-20261205-brand';
 const urlsToCache = [
   '/',
   '/static/style.css',

@@ -1351,6 +1351,10 @@ def ping():
     """Ping simples para verificar se o servidor está respondendo"""
     return 'pong', 200
 
+@app.route('/favicon.ico')
+def favicon():
+    return app.send_static_file('favicon.ico')
+
 @app.route('/manifest.json')
 def manifest():
     """Serve o manifest PWA"""

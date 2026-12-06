@@ -14,12 +14,13 @@
     <meta name="description" content="Sistema profissional de automação para Telegram com interface web moderna">
     
     <!-- Manifest -->
-    <link rel="manifest" href="{{ url_for('static', filename='manifest.json') }}">
+    <link rel="manifest" href="{{ url_for('static', filename='manifest.json', v='20261205') }}">
     
     <!-- Icons -->
-    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
-    <link rel="alternate icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='icon-32.png') }}">
-    <link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='icon-180.png') }}">
+<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="{{ url_for('static', filename='favicon.ico', v='20261205') }}">
+<link rel="icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='icon-32.png', v='20261205') }}">
+<link rel="icon" type="image/svg+xml" sizes="any" href="{{ url_for('static', filename='favicon.svg', v='20261205') }}">
+<link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='icon-180.png', v='20261205') }}">
     
     <title>Telegram Automation System</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ app_version }}">

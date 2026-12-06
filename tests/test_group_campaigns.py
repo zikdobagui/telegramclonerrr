@@ -1936,8 +1936,8 @@ class CampaignStoreTests(unittest.TestCase):
 
     def test_timeout_before_invite_is_retry_but_timeout_after_send_remains_unknown(self):
         from group_campaigns import parallel_group_additions
-        for sent in (False, True):
-            with self.subTest(sent=sent):
+        for error_type, sent in ((kind, sent) for kind in (TimeoutError, ConnectionError) for sent in (False, True)):
+            with self.subTest(sent=sent, error_type=error_type):
                 cid, groups = self.task()
                 self.store.import_leads('leads.json', json.dumps([{'id': 700}, {'id': 701}]).encode(), cid=cid)
                 class Gateway:
@@ -1945,7 +1945,7 @@ class CampaignStoreTests(unittest.TestCase):
                         if payload['id'] == 700:
                             reserve_identity.tracks_request_start = True
                             reserve_identity.request_started = sent
-                            raise TimeoutError()
+                            raise error_type()
                         return True
                 settings = {**self.store.get(cid)['settings'], 'delay_min': 0, 'delay_max': 0}
                 asyncio.run(asyncio.wait_for(parallel_group_additions(self.store, cid, groups[0], Gateway(), settings['sessions'], settings), 3))
