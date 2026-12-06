@@ -46,6 +46,7 @@
                 <fieldset id="campaign-import-options" hidden><legend>Como deseja importar estes leads?</legend><label><input type="radio" name="campaign-import-mode" value="append" checked> Adicionar à lista atual</label><label><input type="radio" name="campaign-import-mode" value="replace"> Substituir a lista atual</label><small>O histórico de contatos já processados é preservado nas duas opções. A importação é aplicada ao salvar.</small></fieldset>
             </section>
             <div class="gc-save"><div><strong>Confira sua tarefa</strong><p id="campaign-preview"></p><small>Salvar não inicia a execução. Depois, clique em Iniciar tarefa.</small></div><button id="campaign-cancel-edit" class="btn" type="button" hidden>Cancelar edição</button><button id="campaign-save-button" class="btn btn-primary" type="submit">Salvar tarefa <i class="fas fa-arrow-right" aria-hidden="true"></i></button></div>
+            <p id="campaign-save-status" role="status" aria-live="polite"></p>
         </form>
     </section>
     <section id="campaign-monitor" class="card gc-monitor">

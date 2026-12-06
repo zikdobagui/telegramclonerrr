@@ -174,6 +174,11 @@
         let response, result;
         try {
             response = await fetch('/api/group-campaigns' + path, {cache:'no-store', signal:controller.signal, ...options});
+            if (response.status === 413) throw new Error('O servidor recusou o tamanho do arquivo. Reduza o arquivo e tente novamente.');
+            if (response.redirected || response.status === 401) throw new Error('Entre novamente no painel para continuar.');
+            if (!response.headers.get('content-type')?.includes('application/json')) {
+                throw new Error(`O servidor respondeu em um formato inesperado (HTTP ${response.status}).`);
+            }
             result = await response.json();
         } catch (error) {
             if (controller.signal.aborted) throw new Error('A consulta demorou demais. Clique em Atualizar para tentar novamente.');
@@ -618,10 +623,10 @@
             if (!el('campaign-list').children.length) el('campaign-list').innerHTML = '<p class="gc-alert" role="alert">As tarefas não foram carregadas. Use Atualizar para tentar novamente.</p>';
         }
     }
-    async function submit(form, work) {
+    async function submit(form, work, reportError = message => notice(message, true)) {
         const buttons = [...form.querySelectorAll('button')];
         buttons.forEach(button => button.disabled = true);
-        try { await work(); } catch (error) { notice(error.message, true); }
+        try { await work(); } catch (error) { reportError(error.message); }
         finally { buttons.forEach(button => button.disabled = false); }
     }
     function initializeCampaigns() {
@@ -685,6 +690,10 @@
         el('campaign-cancel-edit').addEventListener('click', () => { resetEditor(); reveal('campaign-monitor'); });
         el('campaign-create-form').addEventListener('input', preview);
         el('campaign-create-form').addEventListener('change', preview);
+        el('campaign-create-form').addEventListener('invalid', event => {
+            const label = event.target.labels?.[0]?.textContent || 'Campo inválido';
+            el('campaign-save-status').textContent = `${label}: ${event.target.validationMessage}`;
+        }, true);
         el('campaign-session-options').addEventListener('change', event => {
             const option = [...el('campaign-sessions').options].find(option => option.value === event.target.value);
             if (option) option.selected = event.target.checked;
@@ -755,7 +764,10 @@
             const leadFile = fileInput.files[0];
             savingTask = true;
             fileInput.disabled = true;
-            await submit(event.currentTarget, async () => {
+            const saveStatus = el('campaign-save-status');
+            saveStatus.textContent = 'Salvando tarefa…';
+            try {
+              await submit(event.currentTarget, async () => {
                 if (leadFile && leadFile.size > 25 * 1024 * 1024) throw new Error('O arquivo de leads deve ter até 25 MB.');
                 if (!el('campaign-sessions').selectedOptions.length) {
                     el('campaign-session-options').scrollIntoView({behavior:'smooth', block:'center'});
@@ -806,17 +818,29 @@
                     options = {method, body};
                 }
                 const result = await api(taskId === null ? '' : `/${taskId}`, options);
+                const savedId = Number(result.id ?? taskId);
                 resetEditor();
+                saveStatus.textContent = '';
                 const count = result.lead_count;
                 const summary = Number.isInteger(count)
                     ? ` ${count.toLocaleString('pt-BR')} ${count === 1 ? 'lead vinculado' : 'leads vinculados'} à tarefa.`
                     : '';
-                notice(`Tarefa #${result.id} salva.${summary}`);
                 await load();
                 reveal('campaign-monitor');
-            });
-            fileInput.disabled = false;
-            savingTask = false;
+                if (el('campaign-list').querySelector(`[data-task-id="${savedId}"]`)) {
+                    selectTask(savedId);
+                    notice(`Tarefa #${savedId} salva.${summary}`);
+                } else {
+                    notice(`Tarefa #${savedId} salva.${summary} Clique em Atualizar para recarregar a lista.`);
+                }
+              }, message => {
+                  saveStatus.textContent = message;
+                  notice(message, true);
+              });
+            } finally {
+                fileInput.disabled = false;
+                savingTask = false;
+            }
         });
         el('campaign-list').addEventListener('click', async event => {
             const button = event.target.closest('button[data-action]');

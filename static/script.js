@@ -1295,6 +1295,7 @@ async function importExtractGroupsFile(input) {
     try {
         if (file.size > 2 * 1024 * 1024) throw new Error('O arquivo deve ter até 2 MB.');
         document.getElementById('extract-group-list').value = await file.text();
+        updateExtractGroupCount();
         showNotification('Lista carregada. Confira os grupos antes de iniciar.', 'success');
     } catch (error) {
         showNotification(error.message, 'error');
@@ -1303,16 +1304,35 @@ async function importExtractGroupsFile(input) {
     }
 }
 
+function parseExtractGroupList(text) {
+    const groupLinks = [];
+    const invalidLines = [];
+    text.split(/\r\n|\n|\r/).forEach((line, index) => {
+        if (!line.trim()) return;
+        // The group filter exports the target in the last column.
+        const target = line.split('|').pop().trim();
+        const link = target.match(/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/((?:joinchat\/|\+)?[\w-]+)\/?(?:[?#][^\s]*)?$/i);
+        if (link) {
+            groupLinks.push(`https://t.me/${link[1]}`);
+        } else if (/^(?:-?\d+|@?[a-zA-Z][\w]*)$/.test(target)) {
+            groupLinks.push(target);
+        } else {
+            invalidLines.push(index + 1);
+        }
+    });
+    return { groupLinks, invalidLines };
+}
+
 function extractMembersList() {
     const sessionIndex = parseInt(document.getElementById('extract-session').value);
     const linksText = document.getElementById('extract-group-list').value || '';
-    const groupLinks = linksText
-        .split(/\r?\n/)
-        .map(link => {
-            const match = link.match(/https?:\/\/(?:t\.me|telegram\.me)\/[^\s|]+/i);
-            return match ? match[0] : link.trim();
-        })
-        .filter(Boolean);
+    const { groupLinks, invalidLines } = parseExtractGroupList(linksText);
+    if (invalidLines.length) {
+        const preview = invalidLines.slice(0, 5).join(', ');
+        const remaining = invalidLines.length > 5 ? ` (+${invalidLines.length - 5})` : '';
+        showNotification(`Confira o link, username ou ID nas linhas: ${preview}${remaining}.`, 'warning');
+        return;
+    }
     const filters = {
         active_7d: document.getElementById('filter-active-7d')?.checked || false,
         active_3d: document.getElementById('filter-active-3d')?.checked || false,
@@ -1342,6 +1362,18 @@ function extractMembersList() {
         group_links: groupLinks,
         filters
     });
+}
+
+function updateExtractGroupCount() {
+    const field = document.getElementById('extract-group-list');
+    const status = document.getElementById('extract-group-count');
+    const { groupLinks, invalidLines } = parseExtractGroupList(field.value);
+    const count = groupLinks.length;
+    const summary = count === 1 ? '1 grupo válido' : `${count} grupos válidos`;
+    status.textContent = field.value.trim()
+        ? [summary, invalidLines.length && `Linhas para revisar: ${invalidLines.length}`].filter(Boolean).join(' · ')
+        : 'Nenhum grupo informado';
+    status.classList.toggle('has-invalid-lines', invalidLines.length > 0);
 }
 
 // Download exportação
