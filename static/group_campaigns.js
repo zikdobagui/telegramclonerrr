@@ -10,6 +10,8 @@
     let selectedDescriptions = [];
     let version = 0;
     let snapshot = null;
+    let sessionRequest = null;
+    let loadingTasks = 0;
     const taskFromUrl = () => {
         const value = new URL(window.location.href).searchParams.get('group_task');
         return /^\d+$/.test(value || '') && Number(value) > 0 ? Number(value) : null;
@@ -403,37 +405,46 @@
             : `Até ${limit} adições a cada 24h, divididas entre os ${count} grupos.`;
         el('campaign-preview').textContent = `${count} grupos · ${sessions} sessões · até ${perGroup ? count * limit : limit} adições/24h · ${el('campaign-warming').value === 'yes' ? 'com aquecimento' : 'sem aquecimento'}`;
     }
-    function renderSessions() {
+    function visibleSessionOptions() {
         const query = String(el('campaign-session-search')?.value || '').trim().toLocaleLowerCase('pt-BR');
         const available = [...el('campaign-sessions').options].filter(option => !option.disabled);
         const shown = available.filter(option => !query || `${option.dataset.name} ${option.dataset.phone} ${option.value}`.toLocaleLowerCase('pt-BR').includes(query));
+        return {query, available, shown};
+    }
+    function renderSessions() {
+        const {query, available, shown} = visibleSessionOptions();
         el('campaign-session-available').textContent = `${shown.length} de ${available.length} disponíveis`;
+        el('campaign-session-apply').disabled = !shown.length;
         el('campaign-session-options').innerHTML = shown.map(option => `<label class="gc-session"><input type="checkbox" value="${esc(option.value)}" ${option.selected ? 'checked' : ''}><span class="gc-session-identity"><strong>${esc(option.dataset.name)}</strong><small>${esc(option.dataset.phone)}</small></span><span class="gc-session-state">Disponível</span></label>`).join('') || `<p>${query ? 'Nenhuma sessão disponível encontrada.' : 'Nenhuma sessão disponível no momento.'}</p>`;
         preview();
     }
     async function loadSessions() {
-        // The session picker must remain usable even if the optional task-lock
-        // endpoint is temporarily unavailable.
-        const response = await fetch('/api/sessions', {cache:'no-store'});
-        if (!response.ok) throw new Error('Não foi possível carregar sessões');
-        const data = await response.json();
-        let taskData = {};
-        try {
-            const tasksResponse = await fetch('/api/tasks/blocked-sessions', {cache:'no-store'});
-            if (tasksResponse.ok) taskData = await tasksResponse.json();
-        } catch (_) {
-            // Continue with the active sessions; this list is refreshed when
-            // the task-lock endpoint becomes available again.
-        }
-        const occupied = new Set(taskData.reserved_sessions || taskData.blocked_sessions || []);
-        for (const task of snapshot?.campaigns || []) {
-            if (task.status === 'running' && task.id !== editingId) {
-                for (const name of task.settings.sessions || []) occupied.add(name);
+        if (sessionRequest) return sessionRequest;
+        sessionRequest = refreshSessions();
+        try { await sessionRequest; }
+        catch (error) {
+            el('campaign-session-available').textContent = 'Disponibilidade não verificada';
+            if (!el('campaign-sessions').options.length) {
+                el('campaign-session-options').textContent = 'Não foi possível carregar as sessões. Use Atualizar ou abra a tarefa novamente.';
             }
+            throw error;
+        }
+        finally { sessionRequest = null; }
+    }
+    async function refreshSessions() {
+        const [data, locksResponse] = await Promise.all([
+            api('/session-options'),
+            fetch('/api/tasks/blocked-sessions', {cache:'no-store'}),
+        ]);
+        if (!locksResponse.ok) throw new Error('Não foi possível verificar quais sessões estão disponíveis');
+        const taskData = await locksResponse.json();
+        const occupied = new Set([...(taskData.reserved_sessions || []), ...(taskData.blocked_sessions || [])].map(String));
+        for (const task of data.reservations) {
+            if (task.id !== editingId) for (const name of task.sessions) occupied.add(name);
         }
         const selected = new Set(Array.from(el('campaign-sessions').selectedOptions, option => option.value));
         el('campaign-sessions').innerHTML = (data.sessions || []).map((s, index) => {
-            const unavailable = s.active === false || (s.status && s.status !== 'active') || occupied.has(index) || occupied.has(s.session_name);
+            const unavailable = s.active === false || (s.status && s.status !== 'active') || occupied.has(String(index)) || occupied.has(s.session_name);
             const name = [s.first_name, s.last_name].filter(Boolean).join(' ').trim() || s.name || s.username || s.session_name || 'Sem nome';
             const phone = s.phone ? String(s.phone) : 'Telefone não informado';
             sessionLabels.set(s.session_name, name === s.session_name ? (s.phone ? 'Conta ' + s.phone : name.replace(/^Contas_55_/, 'Conta ')) : name);
@@ -467,9 +478,11 @@
     }
     async function editTask(task) {
         if (savingTask) return;
-        await loadSessions();
-        if (savingTask) return;
+        const previousId = editingId;
         editingId = task.id;
+        try { await loadSessions(); }
+        catch (error) { editingId = previousId; throw error; }
+        if (savingTask) return;
         el('campaign-leads-file').value = '';
         el('campaign-import-options').hidden = true;
         el('campaign-create-form').querySelector('[name="campaign-import-mode"][value="append"]').checked = true;
@@ -507,6 +520,7 @@
     }
     async function load() {
         const current = ++version;
+        loadingTasks++;
         try {
             const data = await api();
             if (current !== version) return;
@@ -621,6 +635,8 @@
             el('campaign-status').textContent = error.message;
             el('campaign-task-summary').textContent = 'Não foi possível carregar as tarefas. Clique em Atualizar para tentar novamente.';
             if (!el('campaign-list').children.length) el('campaign-list').innerHTML = '<p class="gc-alert" role="alert">As tarefas não foram carregadas. Use Atualizar para tentar novamente.</p>';
+        } finally {
+            loadingTasks--;
         }
     }
     async function submit(form, work, reportError = message => notice(message, true)) {
@@ -700,6 +716,47 @@
             preview();
         });
         el('campaign-session-search').addEventListener('input', renderSessions);
+        el('campaign-session-apply').addEventListener('click', () => {
+            const {shown} = visibleSessionOptions();
+            const count = Number(el('campaign-session-quantity').value);
+            if (!Number.isInteger(count) || count < 1 || count > shown.length) {
+                notice(`Informe quantas sessões usar (de 1 a ${shown.length}).`, true);
+                return;
+            }
+            const picked = new Set(shown.slice(0, count));
+            for (const option of el('campaign-sessions').options) option.selected = picked.has(option);
+            renderSessions();
+        });
+        const sessionList = el('campaign-session-options');
+        let drag = null;
+        sessionList.addEventListener('pointerdown', event => {
+            if (event.pointerType !== 'mouse' || event.button !== 0) return;
+            const input = event.target.closest('.gc-session')?.querySelector('input');
+            const options = new Map([...el('campaign-sessions').options].map(option => [option.value, option]));
+            drag = input ? {input, options, checked:!input.checked, visited:new Set(), moved:false} : null;
+        });
+        sessionList.addEventListener('pointermove', event => {
+            if (!drag || !(event.buttons & 1)) return;
+            const input = event.target.closest('.gc-session')?.querySelector('input');
+            if (!input || (!drag.moved && input === drag.input)) return;
+            drag.moved = true;
+            for (const item of [drag.input, input]) {
+                if (drag.visited.has(item)) continue;
+                drag.visited.add(item);
+                const option = drag.options.get(item.value);
+                if (!option || option.disabled) continue;
+                item.checked = option.selected = drag.checked;
+            }
+            preview();
+        });
+        window.addEventListener('pointerup', () => {
+            const completed = drag;
+            setTimeout(() => { if (drag === completed) drag = null; }, 0);
+        });
+        window.addEventListener('pointercancel', () => { drag = null; });
+        sessionList.addEventListener('click', event => {
+            if (drag?.moved) event.preventDefault();
+        }, true);
         preview();
         el('campaign-leads-file').addEventListener('change', () => {
             el('campaign-import-options').hidden = editingId === null || !el('campaign-leads-file').files.length;
@@ -1024,11 +1081,10 @@
         window.addEventListener('pagehide', () => { logStream?.close(); logStream = null; });
         window.addEventListener('pageshow', startLogStream);
         el('campaign-refresh').addEventListener('click', async () => {
-            await load();
-            loadSessions().catch(error => notice(error.message, true));
+            await Promise.all([load(), loadSessions().catch(error => notice(error.message, true))]);
         });
         document.querySelector('[data-tab="comingSoon"]').addEventListener('click', async () => {
-            await load();
+            if (!loadingTasks) load();
             loadSessions().catch(error => notice(error.message, true));
         });
         if (selectedTaskId !== null && !el('comingSoon').classList.contains('active')) document.querySelector('[data-tab="comingSoon"]').click();
@@ -1036,7 +1092,9 @@
             load();
             loadSessions().catch(error => notice(error.message, true));
         }
-        setInterval(() => { if (el('comingSoon').classList.contains('active')) load(); }, 10000);
+        setInterval(() => {
+            if (!loadingTasks && !document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden) load();
+        }, 10000);
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeCampaigns, {once:true});
     else initializeCampaigns();

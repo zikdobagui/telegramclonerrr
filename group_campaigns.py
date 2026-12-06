@@ -183,6 +183,19 @@ def transient_request(error):
     return bool(re.fullmatch(r'An error occurred while communicating with DC \d+(?: \(caused by \w+\))?', str(error))) or bool(re.fullmatch(r'Request was unsuccessful \d+ time\(s\)', str(error))) or isinstance(error, (TimeoutError, ConnectionError)) or type(error).__name__ in {'ServerError', 'RpcCallFailError', 'TimedOutError', 'InterdcCallErrorError', 'InterdcCallRichErrorError'}
 
 
+def sqlite_lock_error(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    return str(error).lower().startswith(('database is locked', 'database table is locked', 'database schema is locked'))
+
+
+class CampaignSessionDatabaseBusy(TimeoutError):
+    """SQLite contention while opening a session, before a group request."""
+
+
 def session_auth_error(error):
     """Identify account authorization failures, including wrapped/saved errors."""
     for _ in range(8):
@@ -442,6 +455,8 @@ class CampaignStore:
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, 'group_campaigns.db')
         with self.db() as conn:
+            if conn.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
+                conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript('''
                 CREATE TABLE IF NOT EXISTS campaigns (
                     id INTEGER PRIMARY KEY, name TEXT NOT NULL, settings TEXT NOT NULL,
@@ -564,10 +579,9 @@ class CampaignStore:
     @contextmanager
     def db(self):
         conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA foreign_keys=ON')
-        conn.execute('PRAGMA journal_mode=WAL')
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA foreign_keys=ON')
             with conn:
                 yield conn
         finally:
@@ -820,6 +834,16 @@ class CampaignStore:
                 if group['status'] == 'error' and group['error'].startswith('[CONFIRMACAO_PENDENTE]'):
                     conn.execute("UPDATE groups SET status='ready',error='' WHERE id=?", (group['id'],))
                     group.update(status='ready', error='')
+                if (group['status'] == 'error'
+                        and group['error'].startswith('[OPERACAO] OperationalError:')
+                        and sqlite_lock_error(sqlite3.OperationalError(group['error'].split(':', 1)[1].strip()))
+                        and (group['channel_id'] or group['reference'])):
+                    status = ('warming' if group['warm_until'] > time.time() else 'ready') if group['channel_id'] else 'pending'
+                    updated = conn.execute("UPDATE groups SET status=?,error='' WHERE id=? AND status='error' AND error=?", (status, group['id'], group['error']))
+                    if updated.rowcount:
+                        conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)',
+                                     (cid, f"Grupo {group['slot']}: retomada após bloqueio temporário do banco SQLite. O grupo existente foi preservado.", time.time()))
+                        group.update(status=status, error='')
                 usage = conn.execute("SELECT sum(status IN ('added','sending')),sum(status='added') FROM deliveries WHERE campaign_id=? AND slot=? AND day=? AND status IN ('added','sending')", (cid, group['slot'], cycle)).fetchone()
                 group['today'] = usage[0] or 0
                 group['today_added'] = usage[1] or 0
@@ -1699,7 +1723,8 @@ class CampaignStore:
                     cycle, expires = self.quota_cycle(conn, cid, scope)
                     if expires:
                         starts.append(expires - 86400)
-                    rows = conn.execute("SELECT confirmed_at FROM deliveries WHERE campaign_id=? AND day=? AND status='added'" + (' AND slot=?' if scope else '') + ' ORDER BY confirmed_at', (cid, cycle, scope) if scope else (cid, cycle)).fetchall()
+                    params = (cid, cycle, scope, goal) if scope else (cid, cycle, goal)
+                    rows = conn.execute("SELECT confirmed_at FROM deliveries WHERE campaign_id=? AND day=? AND status='added'" + (' AND slot=?' if scope else '') + ' ORDER BY confirmed_at LIMIT ?', params).fetchall()
                     # Old confirmations have no timestamp: never invent a completion time.
                     reached.append(rows[goal - 1][0] if len(rows) >= goal and all(r[0] for r in rows[:goal]) else None)
                 task['timing'] = {'created_at': task['created'], 'started_at': task.get('started_at') if task['status'] == 'running' else None, 'cycle_started_at': min(starts) if starts else None,
@@ -1830,6 +1855,8 @@ class TelegramCampaignGateway:
                     await asyncio.wait_for(client.disconnect(), timeout=5)
                 except (Exception, asyncio.CancelledError):
                     logging.getLogger(__name__).warning('Limpeza da conexão interrompida para a sessão %s; cliente removido do pool.', name)
+            if sqlite_lock_error(error):
+                raise CampaignSessionDatabaseBusy(f'Banco da sessão {name} temporariamente ocupado') from error
             raise
 
     async def resolve(self, client, reference):
@@ -3216,6 +3243,7 @@ async def campaign_loop(store, cid, gateway):
                     if used >= limit:
                         continue
                 operation_session = group.get('creator') or names[0]
+                creation_requested = False
                 try:
                     if group['channel_id'] and group['status'] != 'ready' and hasattr(gateway, 'member_count'):
                         await store.refresh_member_count(group, gateway)
@@ -3231,6 +3259,7 @@ async def campaign_loop(store, cid, gateway):
                         operation_session = owner
                         descriptions = settings.get('descriptions', [])
                         group_images = settings.get('group_images') or ([settings['group_image']] if settings.get('group_image') else [])
+                        creation_requested = True
                         created = await gateway.create({**group,
                             'description': descriptions[(group['slot'] - 1) % len(descriptions)] if descriptions else '',
                             'group_image': group_images[(group['slot'] - 1) % len(group_images)] if group_images else ''}, owner, lambda **values: store.group_update(gid, **values))
@@ -3397,6 +3426,14 @@ async def campaign_loop(store, cid, gateway):
                         worked = True
                 except Exception as error:
                     kind = type(error).__name__
+                    if sqlite_lock_error(error) or isinstance(error, CampaignSessionDatabaseBusy):
+                        saved = next(g for g in store.groups(cid) if g['id'] == gid)
+                        if saved['channel_id'] or saved['reference'] or not creation_requested or isinstance(error, CampaignSessionDatabaseBusy):
+                            status = ('warming' if saved['warm_until'] > time.time() else 'ready') if saved['channel_id'] else 'pending'
+                            store.group_update(gid, status=status, error='')
+                            store.event_recent(cid, f"Grupo {group['slot']}: banco SQLite temporariamente ocupado. Nova tentativa automática em 15 segundos.", seconds=60)
+                            await wait(15)
+                            continue
                     if transient_request(error) and group['status'] == 'warming':
                         warm_failures[gid] = warm_failures.get(gid, 0) + 1
                         store.event(cid, f"Grupo {group['slot']}: comunicação temporariamente indisponível; o próximo envio será tentado automaticamente. Detalhe: {error}")
@@ -3706,6 +3743,23 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         elif payload.get('lead_file_selected') or request.mimetype == 'multipart/form-data':
             raise ValueError('O arquivo de leads não chegou ao servidor. Selecione o arquivo novamente e salve a tarefa.')
         return payload, lead_upload
+
+    @app.route('/api/group-campaigns/session-options', methods=['GET'])
+    @endpoint
+    def campaign_session_options():
+        username = session['username']
+        store = store_for(username)
+        with store.db() as conn:
+            reservations = [
+                {'id': row['id'], 'sessions': json.loads(row['settings']).get('sessions', [])}
+                for row in conn.execute("SELECT id, settings FROM campaigns WHERE status='running'")
+            ]
+        fields = ('session_name', 'first_name', 'last_name', 'name', 'username', 'phone', 'active', 'status')
+        sessions = [
+            {field: account[field] for field in fields if field in account}
+            for account in get_sessions(username).load_sessions()
+        ]
+        return jsonify(success=True, sessions=sessions, reservations=reservations)
 
     @app.route('/api/group-campaigns', methods=['GET', 'POST'])
     @endpoint

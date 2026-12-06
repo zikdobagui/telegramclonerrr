@@ -19,7 +19,13 @@
 #comingSoon .gc-session-tools { display:flex; align-items:center; gap:8px; margin-bottom:7px; }
 #comingSoon .gc-session-tools input { min-width:0; flex:1; padding:7px 9px; font-size:12px; }
 #comingSoon .gc-session-tools span { color:#94a3b8; font-size:11px; white-space:nowrap; }
-#comingSoon .gc-sessions { display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:6px; max-height:280px; overflow:auto; margin-bottom:8px; padding-right:2px; }
+#comingSoon .gc-sessions { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; max-height:280px; overflow:auto; margin-bottom:8px; padding-right:2px; user-select:none; }
+#comingSoon .gc-session-tools { flex-wrap:wrap; }
+#comingSoon .gc-session-search { display:flex; align-items:center; gap:8px; flex:1 1 220px; margin:0; }
+#comingSoon .gc-session-search input { width:100%; min-height:44px; }
+#comingSoon .gc-session-quantity input { flex:0 0 76px; width:76px; min-height:44px; }
+#comingSoon .gc-session-quantity .btn { min-height:44px; }
+#comingSoon .gc-session-instructions { display:block; margin:0 0 10px; }
 #comingSoon .gc-session { display:flex; align-items:center; gap:8px; padding:10px; border:1px solid rgba(148,163,184,.18); border-radius:8px; color:#cbd5e1; font-size:12px; cursor:pointer; overflow-wrap:anywhere; background:rgba(15,23,42,.72); }
 #comingSoon .gc-session:has(input:checked) { border-color:#38bdf8; background:rgba(14,165,233,.12); }
 #comingSoon .gc-session:has(input:disabled) { opacity:.5; cursor:not-allowed; }

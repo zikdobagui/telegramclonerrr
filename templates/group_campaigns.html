@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="{{ url_for('static', filename='group_campaigns.css') }}?v={{ app_version }}-{{ app_commit }}-task-view-3">
+<link rel="stylesheet" href="{{ url_for('static', filename='group_campaigns.css') }}?v={{ app_version }}-{{ app_commit }}-session-list">
 <div class="tab-content gc-workspace" id="comingSoon">
     <header class="gc-workspace-header">
         <div><span class="gc-eyebrow">AUTOMAÇÃO DE GRUPOS</span><h2>Tarefas de grupos</h2><p>Suas tarefas em execução continuam no servidor, mesmo com o navegador fechado ou o PC desligado.</p></div>
@@ -21,7 +21,13 @@
             </section>
             <section class="gc-step" id="campaign-step-sessions"><div class="gc-step-heading"><span class="factory-step">02</span><div><h3>Escolha as sessões</h3><p>Marque as contas que vão trabalhar nesta tarefa.</p></div></div>
                 <select id="campaign-sessions" multiple hidden aria-label="Sessões selecionadas"></select>
-                <div class="gc-session-tools"><input id="campaign-session-search" type="search" placeholder="Pesquisar sessão disponível" aria-label="Pesquisar sessão disponível"><span id="campaign-session-available">Carregando…</span></div>
+                <div class="gc-session-tools"><label class="gc-session-search"><i class="fas fa-search" aria-hidden="true"></i><input id="campaign-session-search" type="search" placeholder="Buscar por nome ou telefone" aria-label="Buscar sessão disponível"></label><span id="campaign-session-available">Carregando…</span></div>
+                <div class="gc-session-tools gc-session-quantity">
+                    <label for="campaign-session-quantity">Quantas sessões usar?</label>
+                    <input id="campaign-session-quantity" type="text" value="1" inputmode="numeric">
+                    <button id="campaign-session-apply" type="button" class="btn" disabled>Selecionar primeiras</button>
+                </div>
+                <small class="gc-session-instructions">A seleção por quantidade usa as primeiras sessões da busca. Você também pode clicar ou arrastar pelas linhas.</small>
                 <div id="campaign-session-options" class="gc-sessions" role="group" aria-label="Sessões disponíveis"><p>Carregando sessões…</p></div><small id="campaign-session-count">0 selecionadas</small>
             </section>
             <section class="gc-step" id="campaign-step-distribution"><div class="gc-step-heading"><span class="factory-step">03</span><div><h3>Defina a meta de adição</h3><p>Defina a meta para um ciclo de 24 horas, contado a partir da primeira tentativa, sem reset à meia-noite; quando ela for por grupo, o sistema conclui o grupo atual antes do próximo. Grupos com erro ficam sinalizados e são ignorados.</p></div></div>
