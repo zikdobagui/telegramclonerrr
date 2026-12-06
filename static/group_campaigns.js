@@ -193,6 +193,11 @@
         el('campaign-status').textContent = message;
         if (typeof showNotification === 'function') showNotification(message, error ? 'error' : 'success');
     }
+    function sessionWaitLabel(wait) {
+        if (wait.requires_review) return wait.review_label || 'Precisa de revisão manual no Telegram (sem prazo automático)';
+        if (!wait.until) return 'Prazo de nova consulta ainda não informado';
+        return 'Próxima consulta a partir de ' + new Date(wait.until * 1000).toLocaleString('pt-BR', {timeZone:'America/Sao_Paulo'}) + ' BRT';
+    }
     function eventTone(message) {
         const text = String(message || '').toLocaleLowerCase('pt-BR');
         if (/^executor da tarefa iniciado|^tarefa iniciada com/.test(text)) return 'info';
@@ -532,7 +537,7 @@
                 const focus = perGroup ? task.groups.find(group => group.status !== 'error' && (group.today_added || 0) < group.daily_limit) : null;
                 const sessionWaits = task.session_waits || [];
                 const readySessions = Math.max(0, (task.settings.sessions || []).length - sessionWaits.length);
-                const spamAlert = sessionWaits.length ? `<details class="gc-alert gc-session-alert" data-detail="waits-${task.id}"><summary>⚠️ ${readySessions} livres · ${sessionWaits.length} em espera <span>Ver detalhes</span></summary><p>A tarefa ignora sessões em espera e continua com as que estão livres. Se todas estiverem limitadas, ela retoma automaticamente após o prazo. Contas congeladas exigem revisão manual.</p><ul>${sessionWaits.map(wait => `<li><strong>${esc(wait.name)}</strong> — ${esc(wait.requires_review ? 'precisa de revisão manual no Telegram (sem prazo automático)' : 'disponível novamente em ' + new Date(wait.until * 1000).toLocaleString('pt-BR', {timeZone:'America/Sao_Paulo'}) + ' BRT')}${wait.kind ? ` · ${esc(wait.kind)}` : ''}${wait.reason ? ` · ${esc(wait.reason)}` : ''}</li>`).join('')}</ul></details>` : `<p class="gc-session-summary">${(task.settings.sessions || []).length} sessões configuradas · nenhuma em espera</p>`;
+                const spamAlert = sessionWaits.length ? `<details class="gc-alert gc-session-alert" data-detail="waits-${task.id}"><summary>⚠️ ${readySessions} sem espera registrada · ${sessionWaits.length} em espera/revisão <span>Ver detalhes</span></summary><p>Contas em espera ficam fora da rodada. FloodWait informa quando uma nova consulta pode ser tentada, sem garantir liberação. Falhas de autorização exigem reconectar a sessão; spam e contas congeladas precisam de revisão no Telegram.</p><ul>${sessionWaits.map(wait => `<li><strong>${esc(wait.name)}</strong> — ${esc(sessionWaitLabel(wait))}${wait.kind ? ` · ${esc(wait.kind)}` : ''}${wait.reason ? ` · ${esc(wait.reason)}` : ''}</li>`).join('')}</ul></details>` : `<p class="gc-session-summary">${(task.settings.sessions || []).length} sessões configuradas · nenhuma em espera</p>`;
                 return `<section class="card task-card-modern gc-task" data-task-id="${task.id}" data-status="${esc(task.status)}" data-search="${esc((task.name + ' #' + task.id).toLocaleLowerCase('pt-BR'))}">
                     <details class="gc-task-disclosure" data-detail="task-${task.id}">
                     <summary class="gc-task-row">

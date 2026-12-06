@@ -54,3 +54,9 @@ assert.ok(!context.render(queueEvent).includes('Resultado ainda não confirmado'
 assert.ok(!context.render(queueEvent).includes('1 resultado(s) ainda sem confirmação'));
 assert.match(context.render([{id:17,created:1796300000,message:'Sessão one: autorização indisponível durante a confirmação (AuthKeyUnregisteredError); reconecte esta conta.'}]), /Uma conta precisa ser reconectada/);
 assert.match(context.render([{id:18,created:1796300000,message:'Grupo 1: lead #123: verificação pendente: Nenhuma conta disponível para verificar a participação. Revise as autorizações e os prazos de espera; nenhum convite foi reenviado.'}]), /Aguardando uma conta disponível para verificar/);
+
+vm.runInContext(source.slice(source.indexOf('    function sessionWaitLabel('), source.indexOf('    function eventTone(')) + ';this.waitLabel = sessionWaitLabel;', context);
+assert.equal(context.waitLabel({requires_review:true, review_label:'Reconectar a sessão; esperar não recupera a autorização', until:1796300000}), 'Reconectar a sessão; esperar não recupera a autorização');
+assert.equal(context.waitLabel({requires_review:true, review_label:'Revisar restrição no @SpamBot', until:1796300000}), 'Revisar restrição no @SpamBot');
+assert.match(context.waitLabel({until:1796300000}), /^Próxima consulta a partir de /);
+assert.ok(!context.waitLabel({until:1796300000}).includes('disponível novamente'));

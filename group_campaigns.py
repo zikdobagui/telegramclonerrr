@@ -304,12 +304,24 @@ def session_wait_details(data_dir, session_names):
             # keeping session_floods.json compatible with every other worker.
             if isinstance(raw, dict):
                 detail = {**raw, **detail}
+            kind = str(detail.get('kind') or '')
+            reason = str(detail.get('reason') or 'Limitação/flood registrada anteriormente.')
+            review_label = ''
+            if kind in {'AuthKeyDuplicatedError', 'AuthKeyUnregisteredError', 'AuthKeyInvalidError',
+                        'AuthKeyNotFound', 'SessionRevokedError', 'SessionExpiredError', 'UnauthorizedError'} or session_auth_error(ValueError(reason)):
+                review_label = 'Reconectar a sessão; esperar não recupera a autorização'
+            elif kind in {'PeerFloodError', 'UserRestrictedError'} or session_restriction(ValueError(reason)):
+                review_label = 'Revisar a restrição no Telegram/@SpamBot; sem prazo de liberação informado'
             result.append({
                 'name': name,
                 'until': until.timestamp(),
                 'until_text': brasilia_time(until),
-                'reason': str(detail.get('reason') or 'Limitação/flood registrada anteriormente.'),
-                'kind': str(detail.get('kind') or ''),
+                'reason': reason,
+                'kind': kind,
+                # This deadline controls the next local probe. It is not a
+                # promise that an invalid key/spam restriction will recover.
+                'requires_review': bool(review_label),
+                'review_label': review_label,
             })
     return result
 
