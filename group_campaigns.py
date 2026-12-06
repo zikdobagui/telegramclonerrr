@@ -2592,6 +2592,8 @@ class TelegramCampaignGateway:
             client, peer = await self.peer(group, name)
             user = await resolve_user(client, name)
             if user is None:
+                if self.confirmation_details[did].startswith('Verificação de participação ainda pendente'):
+                    self.confirmation_details[did] = 'Esta conta não possui referência utilizável para o ID importado. A consulta parcial dos membros não comprova ausência; nenhum convite foi reenviado.'
                 # Share bounded, incremental scans between pending deliveries.
                 # Repeating a full group extraction for every unresolved user
                 # occupies the account and can trigger participant FloodWait.
@@ -2641,6 +2643,9 @@ class TelegramCampaignGateway:
         candidates = list(dict.fromkeys([delivery.get('session_name'), group['creator'], *self.sessions]))
         candidates = [name for name in candidates
                       if name and name in self.sessions and not session_wait_until(data_dir, name)]
+        if not candidates:
+            self.confirmation_details[did] = 'Nenhuma conta disponível para verificar a participação. Revise as autorizações e os prazos de espera; nenhum convite foi reenviado.'
+            return None
         if candidates:
             rotations = getattr(self, '_delivery_check_offsets', None)
             if rotations is None:
@@ -2679,6 +2684,8 @@ class TelegramCampaignGateway:
                 self.confirmation_details[did] = 'Contas ocupadas com outras operações. A verificação será retomada quando uma conta ficar disponível.'
                 continue
             except ConfirmationAccountUnavailable:
+                if self.confirmation_details[did].startswith('Verificação de participação ainda pendente'):
+                    self.confirmation_details[did] = 'Contas temporariamente indisponíveis para consulta. Aguardando o prazo de recuperação; nenhum convite foi reenviado.'
                 continue
             except Exception as error:
                 tried += 1
@@ -3080,7 +3087,7 @@ async def campaign_loop(store, cid, gateway):
     turn = 0
     warm_failures = {}
     next_confirmation_check = {}
-    next_confirmation_index = {}
+    last_confirmation_id = {}
     confirmation_group_cursor = 0
     data_dir = os.path.dirname(store.path)
     store.event_recent(cid, f'Executor da tarefa iniciado: {len(names)} sessão(ões) configurada(s). O histórico mostrará cada adição ou motivo de espera.', seconds=30)
@@ -3146,36 +3153,47 @@ async def campaign_loop(store, cid, gateway):
                                    JOIN leads canonical ON canonical.id=COALESCE(original.canonical_id,original.id)
                                    WHERE d.group_id=? AND d.status='unknown' ORDER BY d.id""", (gid,))]
                         pending_count = len(pending)
-                        cursor = next_confirmation_index.get(gid, 0)
+                        previous_id = last_confirmation_id.get(gid, 0)
+                        cursor = next((index for index, row in enumerate(pending) if row['id'] > previous_id), 0)
                         if pending:
                             cursor %= pending_count
                             pending = (pending + pending)[cursor:cursor + min(10, pending_count)]
-                            next_confirmation_index[gid] = (cursor + len(pending)) % pending_count
                             store.event_recent(cid, f"Grupo {group['slot']}: verificando {len(pending)} de {pending_count} contatos sem confirmação. Só serão reenviados se o Telegram confirmar que não estão no grupo.", seconds=60)
 
-                        async def inspect_delivery(delivery):
-                            try:
-                                return delivery, await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=CONFIRMATION_TIMEOUT)
-                            except Exception as error:
-                                store.event_recent(cid, f"Grupo {group['slot']}: consulta de confirmação indisponível ({type(error).__name__}).")
-                                return delivery, None
-
-                        confirmations = await asyncio.gather(*(inspect_delivery(delivery) for delivery in pending))
+                        # These checks use the same account pool. Running ten
+                        # together makes them report each other's locks as busy.
+                        # Bound the complete round, not ten serial timeouts.
+                        deadline = time.monotonic() + CONFIRMATION_TIMEOUT
                         unresolved = 0
-                        for delivery, confirmed in confirmations:
+                        busy_checks = 0
+                        for delivery in pending:
+                            if store.get(cid)['status'] != 'running':
+                                break
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            try:
+                                confirmed = await asyncio.wait_for(gateway.check_delivery(group, delivery), timeout=remaining)
+                            except Exception as error:
+                                store.event_recent(cid, f"Grupo {group['slot']}: consulta de confirmação indisponível ({type(error).__name__}: {str(error)[:200]}).")
+                                confirmed = None
+                            last_confirmation_id[gid] = delivery['id']
                             if confirmed is None:
                                 unresolved += 1
                                 detail = getattr(gateway, 'confirmation_detail', lambda did: '')(delivery['id'])
                                 if detail:
                                     store.finish(delivery['id'], 'unknown', detail)
-                                    store.event_recent(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']}: verificação pendente: {detail}", seconds=300)
+                                    if detail.startswith(('Contas ocupadas', 'Nenhuma conta disponível', 'Contas temporariamente indisponíveis')):
+                                        busy_checks += 1
+                                    else:
+                                        store.event_recent(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']}: verificação pendente: {detail}", seconds=300)
                                 continue
                             if confirmed is False:
                                 reconciling_only = False
                             store.finish(delivery['id'], 'added' if confirmed else 'retry', '' if confirmed else 'Reconciliação: lead não participa do grupo; vaga liberada com segurança para nova tentativa.')
                             store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} {'adicionado e confirmado pela reconciliação' if confirmed else 'não localizado no grupo; liberado para nova tentativa segura' }.")
                         if unresolved:
-                            store.event_recent(cid, f"Grupo {group['slot']}: {unresolved} contatos seguem sem confirmação; ficam preservados e outros leads continuam.", seconds=60)
+                            store.event_recent(cid, f"Grupo {group['slot']}: {unresolved} consultas ainda sem conclusão, incluindo {busy_checks} aguardando contas disponíveis. Contatos preservados; nenhum reenvio foi liberado por falta de resposta.", seconds=300)
                     if store.get(cid)['status'] != 'running':
                         break
                     # Re-read after reconciliation. Unknown outcomes never consume
@@ -3263,7 +3281,7 @@ async def campaign_loop(store, cid, gateway):
                                 store.event_recent(cid, 'A coleta inicial continuará do ponto salvo. Iniciando as contas disponíveis sem aguardar a coleta completa.', seconds=60)
                         expired = expired_session_waits(data_dir, names)
                         if expired:
-                            store.event_once(cid, 'Espera de spam/flood encerrada para: ' + ', '.join(expired) + '. A tarefa continua ativa e está testando estas sessões novamente agora.')
+                            store.event_recent(cid, 'Prazo de espera encerrado para: ' + ', '.join(expired) + '. As contas poderão ser consultadas novamente; o fim do prazo não confirma que o Telegram já liberou a conta.', seconds=300)
                         if settings.get('parallel_sessions', False):
                             group_work = bool(await parallel_group_additions(
                                 store, cid, group, gateway, available_names, settings))

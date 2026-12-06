@@ -53,3 +53,4 @@ assert.match(context.render(queueEvent), /Sem contatos liberados para esta conta
 assert.ok(!context.render(queueEvent).includes('Resultado ainda não confirmado'));
 assert.ok(!context.render(queueEvent).includes('1 resultado(s) ainda sem confirmação'));
 assert.match(context.render([{id:17,created:1796300000,message:'Sessão one: autorização indisponível durante a confirmação (AuthKeyUnregisteredError); reconecte esta conta.'}]), /Uma conta precisa ser reconectada/);
+assert.match(context.render([{id:18,created:1796300000,message:'Grupo 1: lead #123: verificação pendente: Nenhuma conta disponível para verificar a participação. Revise as autorizações e os prazos de espera; nenhum convite foi reenviado.'}]), /Aguardando uma conta disponível para verificar/);

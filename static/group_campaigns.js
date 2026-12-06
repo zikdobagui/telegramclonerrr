@@ -229,7 +229,7 @@
             if (/sem ID utilizável|username.*não corresponde|ID importado|username da lista não está disponível/i.test(raw)) {
                 title = 'Verificação precisa de dados atualizados';
                 note = 'Atualize a extração deste contato com o ID e o username corretos. Nenhum convite foi reenviado.';
-            } else if (/Contas ocupadas/i.test(raw)) {
+            } else if (/Contas ocupadas|Nenhuma conta disponível|Contas temporariamente indisponíveis/i.test(raw)) {
                 title = 'Aguardando uma conta disponível para verificar';
                 note = 'A consulta continua quando uma conta ficar livre. Nenhum convite foi reenviado.';
                 tone = 'waiting';

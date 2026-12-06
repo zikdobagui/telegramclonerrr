@@ -2396,6 +2396,66 @@ class CampaignStoreTests(unittest.TestCase):
             self.assertEqual(self.store.groups(cid)[0]['today'], 0)
             self.assertIsNotNone(self.store.claim(cid, groups[0]['id']))
 
+    def test_pending_checks_do_not_compete_for_the_same_account(self):
+        cid, groups = self.task()
+        self.leads(3)
+        for _ in range(3):
+            delivery = self.store.claim(cid, groups[0]['id'])
+            self.store.finish(delivery['id'], 'unknown')
+        store = self.store
+
+        class Gateway:
+            active = 0
+            peak = 0
+            checked = 0
+
+            async def check_delivery(self, group, delivery):
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+                try:
+                    await asyncio.sleep(.001)
+                    return True
+                finally:
+                    self.active -= 1
+                    self.checked += 1
+                    if self.checked == 3:
+                        store.state(cid, 'paused')
+
+            async def close(self):
+                pass
+
+        gateway = Gateway()
+        asyncio.run(campaign_loop(store, cid, gateway))
+        self.assertEqual(gateway.peak, 1)
+        self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 3})
+
+    def test_confirmation_round_has_one_total_deadline_and_preserves_unchecked_contacts(self):
+        cid, groups = self.task()
+        self.leads(3)
+        for _ in range(3):
+            delivery = self.store.claim(cid, groups[0]['id'])
+            self.store.finish(delivery['id'], 'unknown')
+        store = self.store
+
+        class Gateway:
+            checked = 0
+
+            async def check_delivery(self, group, delivery):
+                self.checked += 1
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    store.state(cid, 'paused')
+
+            async def close(self):
+                pass
+
+        gateway = Gateway()
+        with patch('group_campaigns.CONFIRMATION_TIMEOUT', .01):
+            asyncio.run(campaign_loop(store, cid, gateway))
+        self.assertEqual(gateway.checked, 1)
+        self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'unknown': 3})
+
     def test_pending_confirmation_releases_or_confirms_last_quota_slot(self):
         for confirmed in (True, False):
             with self.subTest(confirmed=confirmed):
