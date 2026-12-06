@@ -126,3 +126,52 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(type(client.await_args.args[0]).__name__, 'GetParticipantRequest')
         gateway.resolve.assert_not_awaited()
         gateway.renew_invite.assert_not_awaited()
+
+    async def test_legacy_delivery_uses_imported_id_and_fresh_username_before_membership_check(self):
+        from telethon.tl.types import User
+        from telethon.errors import UserNotParticipantError
+        for present in (False, True):
+            with self.subTest(present=present):
+                gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+                membership = SimpleNamespace(participant=SimpleNamespace()) if present else UserNotParticipantError(None)
+                client = AsyncMock(side_effect=[SimpleNamespace(users=[User(id=123, access_hash=789)]), membership])
+                client.get_input_entity.side_effect = ValueError('not cached')
+                gateway.peer = AsyncMock(return_value=(client, 'destination'))
+                result = await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+                    'id': 9, 'resolved_id': None, 'resolved_hash': None, 'session_name': 'one',
+                    'lead_payload': '{"id":123,"username":"current_user"}'})
+                self.assertEqual(result, present)
+                self.assertEqual([type(call.args[0]).__name__ for call in client.await_args_list],
+                                 ['ResolveUsernameRequest', 'GetParticipantRequest'])
+                self.assertEqual(client.await_args.args[0].participant.user_id, 123)
+                self.assertEqual(client.await_args.args[0].participant.access_hash, 789)
+
+    async def test_changed_username_and_empty_member_list_do_not_prove_legacy_absence(self):
+        from telethon.tl.types import User
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        client = AsyncMock(return_value=SimpleNamespace(users=[User(id=999, access_hash=789)]))
+        client.get_input_entity.side_effect = ValueError('not cached')
+        class HiddenMembers(list):
+            total = 0
+        client.get_participants.return_value = HiddenMembers()
+        gateway.peer = AsyncMock(return_value=(client, 'destination'))
+        result = await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+            'id': 9, 'resolved_id': None, 'session_name': 'one',
+            'lead_payload': {'id': 123, 'username': 'changed_user'}})
+        self.assertIsNone(result)
+        client.assert_awaited_once()
+        self.assertEqual(type(client.await_args.args[0]).__name__, 'ResolveUsernameRequest')
+        self.assertIn('não corresponde', gateway.confirmation_detail(9))
+
+    async def test_legacy_check_uses_only_hash_collected_for_the_checking_account(self):
+        from telethon.errors import UserNotParticipantError
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        gateway.lookup_lead_reference = lambda name, uid: 789 if name == 'one' else None
+        client = AsyncMock(side_effect=UserNotParticipantError(None))
+        gateway.peer = AsyncMock(return_value=(client, 'destination'))
+        result = await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+            'id': 9, 'resolved_id': None, 'session_name': 'old_account',
+            'lead_payload': {'id':123,'access_hash':999}})
+        self.assertFalse(result)
+        self.assertEqual(client.await_args.args[0].participant.access_hash, 789)
+        client.get_input_entity.assert_not_awaited()

@@ -45,3 +45,5 @@ assert.match(context.render(named, {}, {added:25, unknown:2}), /25 adições con
 assert.match(context.render(named, {}, {added:25, unknown:2}), /2 resultado\(s\) ainda sem confirmação/);
 
 assert.match(context.render([{id:14,created:1796300000,message:'Grupo 1: sessão account · lead #123: Consulta parcial. Contato adiado; esta conta seguirá para outros contatos.'}]), /Contato adiado; seguindo para outros/);
+
+assert.match(context.render([{id:15,created:1796300000,message:'Grupo 1: lead #123: verificação pendente: O username atual não corresponde ao ID importado. Atualize a extração deste contato; nenhum convite foi reenviado.'}]), /Verificação precisa de dados atualizados/);

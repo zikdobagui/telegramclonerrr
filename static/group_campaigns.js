@@ -188,6 +188,19 @@
             title = 'Adição confirmada'; note = 'O Telegram confirmou a participação deste contato no grupo.'; outcome = 'added'; tone = 'success';
         } else if (/não confirmado|sem confirmação|não foi possível confirmar|participação ainda não confirmada/i.test(raw)) {
             title = 'Resultado ainda não confirmado'; note = 'O convite precisa de verificação. Ainda não conta como adição concluída.'; outcome = 'unknown'; tone = 'warning';
+        } else if (/verificação pendente:/i.test(raw)) {
+            outcome = 'unknown'; tone = 'warning';
+            if (/sem ID utilizável|username.*não corresponde|ID importado|username da lista não está disponível/i.test(raw)) {
+                title = 'Verificação precisa de dados atualizados';
+                note = 'Atualize a extração deste contato com o ID e o username corretos. Nenhum convite foi reenviado.';
+            } else if (/Contas ocupadas/i.test(raw)) {
+                title = 'Aguardando uma conta disponível para verificar';
+                note = 'A consulta continua quando uma conta ficar livre. Nenhum convite foi reenviado.';
+                tone = 'waiting';
+            } else {
+                title = 'Verificação de participação pendente';
+                note = 'A consulta desta rodada não foi concluída. O contato foi preservado; veja o motivo nos detalhes.';
+            }
         } else if (/ignorado por duplicidade|já estava no grupo/i.test(raw)) {
             title = 'Contato ignorado por duplicidade'; note = 'Nenhuma nova adição foi contabilizada.'; outcome = 'skipped'; tone = 'info';
         } else if (/não adicionado pelo Telegram|Telegram não permitiu adicionar/i.test(raw)) {

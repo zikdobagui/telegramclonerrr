@@ -1752,6 +1752,7 @@ class TelegramCampaignGateway:
         self.source_scan_state = {}
         self.source_group_ids = {}
         self.username_retry_at = {}
+        self.confirmation_details = {}
         self.source_reference_retry_at = {}
         self.source_reference_errors = {}
 
@@ -2494,39 +2495,98 @@ class TelegramCampaignGateway:
         except Exception as error:
             raise InviteConfirmationError('Convite enviado, mas não foi possível confirmar a participação.') from error
 
+    def confirmation_detail(self, delivery_id):
+        return self.confirmation_details.get(delivery_id, '')
+
     async def check_delivery(self, group, delivery):
+        from telethon import utils
         from telethon.tl.functions.channels import GetParticipantRequest
+        from telethon.tl.functions.contacts import ResolveUsernameRequest
         from telethon.tl.types import InputUser, PeerUser, ChannelParticipantLeft, ChannelParticipantBanned
-        from telethon.errors import UserNotParticipantError
-        uid = delivery.get('resolved_id')
-        if not uid:
-            # Without a resolved Telegram identity, absence cannot be proven.
-            # Keep the result pending instead of risking a duplicate invitation.
+        from telethon.errors import UserNotParticipantError, UsernameNotOccupiedError, UsernameInvalidError
+        raw_payload = delivery.get('lead_payload') or {}
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        except (ValueError, TypeError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        # Older failures occurred before reserve_identity stored resolved_id.
+        # The imported immutable ID is usable for a read-only membership check.
+        raw_uid = delivery.get('resolved_id') or payload.get('id')
+        did = delivery.get('id')
+        if not str(raw_uid or '').isdigit() or int(raw_uid) <= 0:
+            self.confirmation_details[did] = 'Registro antigo sem ID utilizável para verificar a participação. Reimporte uma extração com ID e username válidos; nenhum convite foi reenviado.'
             return None
+        uid = int(raw_uid)
+        self.confirmation_details[did] = 'Verificação de participação ainda pendente; nenhum convite foi reenviado.'
         data_dir = self.paths.get('data_dir', '')
         audit = getattr(self, 'audit', lambda message: None)
 
+        def checked_user(entity):
+            if getattr(entity, 'deleted', False) is True or getattr(entity, 'min', False) is True:
+                return None
+            try:
+                user = utils.get_input_user(entity)
+            except (TypeError, ValueError):
+                return None
+            return user if getattr(user, 'user_id', None) == uid and getattr(user, 'access_hash', None) else None
+
+        async def resolve_user(client, name, refresh=False):
+            if not refresh:
+                if name == delivery.get('session_name') and delivery.get('resolved_id') and delivery.get('resolved_hash'):
+                    return InputUser(uid, int(delivery['resolved_hash']))
+                own_hash = getattr(self, 'lookup_lead_reference', lambda name, uid: None)(name, uid)
+                if own_hash:
+                    return InputUser(uid, int(own_hash))
+                try:
+                    user = checked_user(await client.get_input_entity(PeerUser(uid)))
+                    if user:
+                        return user
+                except (ValueError, TypeError, KeyError):
+                    pass
+            username = str(payload.get('username') or '').strip().lstrip('@')
+            if username:
+                try:
+                    response = await client(ResolveUsernameRequest(username))
+                except (UsernameNotOccupiedError, UsernameInvalidError):
+                    self.confirmation_details[did] = 'O username da lista não está disponível. A verificação precisa de uma referência atual para o mesmo ID; nenhum convite foi reenviado.'
+                    return None
+                for entity in response.users:
+                    user = checked_user(entity)
+                    if user:
+                        return user
+                self.confirmation_details[did] = 'O username atual não corresponde ao ID importado. Atualize a extração deste contato; nenhum convite foi reenviado para outra pessoa.'
+            return None
+
         async def inspect(name):
             client, peer = await self.peer(group, name)
+            user = await resolve_user(client, name)
+            if user is None:
+                members = await client.get_participants(peer, limit=None)
+                for member in members:
+                    if member.id == uid:
+                        return True
+                # A missing identity in a possibly hidden/partial list does
+                # not prove absence. Only GetParticipant can release a resend.
+                return None
             try:
-                if name == delivery.get('session_name') and delivery.get('resolved_hash'):
-                    user = InputUser(int(uid), int(delivery['resolved_hash']))
-                else:
-                    try:
-                        user = await client.get_input_entity(PeerUser(int(uid)))
-                    except ValueError:
-                        members = await client.get_participants(peer, limit=None)
-                        for member in members:
-                            if member.id == int(uid):
-                                return True
-                        total = getattr(members, 'total', None)
-                        return False if isinstance(total, int) and len(members) >= total else None
                 result = await client(GetParticipantRequest(peer, user))
-                participant = result.participant
-                return not isinstance(participant, ChannelParticipantLeft) and not (
-                    isinstance(participant, ChannelParticipantBanned) and participant.left)
             except UserNotParticipantError:
                 return False
+            except Exception as error:
+                if type(error).__name__ not in {'UserIdInvalidError', 'ParticipantIdInvalidError'}:
+                    raise
+                user = await resolve_user(client, name, refresh=True)
+                if user is None:
+                    return None
+                try:
+                    result = await client(GetParticipantRequest(peer, user))
+                except UserNotParticipantError:
+                    return False
+            participant = result.participant
+            return not isinstance(participant, ChannelParticipantLeft) and not (
+                isinstance(participant, ChannelParticipantBanned) and participant.left)
 
         candidates = list(dict.fromkeys([delivery.get('session_name'), group['creator'], *self.sessions]))
         candidates = [name for name in candidates
@@ -2555,11 +2615,14 @@ class TelegramCampaignGateway:
                 result = await inspect_account(name)
                 tried += 1
                 if result is not None:
+                    self.confirmation_details.pop(did, None)
                     return result
             except ConfirmationAccountBusy:
+                self.confirmation_details[did] = 'Contas ocupadas com outras operações. A verificação será retomada quando uma conta ficar disponível.'
                 continue
             except Exception as error:
                 tried += 1
+                self.confirmation_details[did] = f'Não foi possível verificar a participação nesta rodada: {type(error).__name__}: {str(error)[:200]}. Nenhum convite foi reenviado.'
                 if session_auth_error(error):
                     if data_dir:
                         place_session_on_wait(data_dir, name, session_auth_error(error))
@@ -3011,7 +3074,10 @@ async def campaign_loop(store, cid, gateway):
                             conn.execute("UPDATE deliveries SET status='unknown',error='Reserva sem executor ativo; aguardando reconciliação sem reenvio.' WHERE group_id=? AND day=? AND status='sending'", (gid, cycle))
                         with store.db() as conn:
                             pending = [dict(row) for row in conn.execute(
-                                "SELECT * FROM deliveries WHERE group_id=? AND status='unknown' ORDER BY id", (gid,))]
+                                """SELECT d.*, canonical.payload AS lead_payload FROM deliveries d
+                                   JOIN leads original ON original.id=d.lead_id
+                                   JOIN leads canonical ON canonical.id=COALESCE(original.canonical_id,original.id)
+                                   WHERE d.group_id=? AND d.status='unknown' ORDER BY d.id""", (gid,))]
                         pending_count = len(pending)
                         cursor = next_confirmation_index.get(gid, 0)
                         if pending:
@@ -3032,6 +3098,10 @@ async def campaign_loop(store, cid, gateway):
                         for delivery, confirmed in confirmations:
                             if confirmed is None:
                                 unresolved += 1
+                                detail = getattr(gateway, 'confirmation_detail', lambda did: '')(delivery['id'])
+                                if detail:
+                                    store.finish(delivery['id'], 'unknown', detail)
+                                    store.event_recent(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']}: verificação pendente: {detail}", seconds=300)
                                 continue
                             if confirmed is False:
                                 reconciling_only = False

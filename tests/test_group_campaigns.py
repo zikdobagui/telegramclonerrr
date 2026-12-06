@@ -395,6 +395,41 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         client.assert_awaited_once()
         self.assertEqual(gateway.source_page.await_count, 6)
 
+    async def test_legacy_unknown_advances_only_after_absence_is_confirmed_in_telegram(self):
+        from telethon.tl.types import InputUser
+        from telethon.errors import UserNotParticipantError
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Legacy recovery', 'count': 1, 'daily_limit': 1}, ['one'])
+            group = store.groups(cid)[0]
+            store.group_update(group['id'], status='ready')
+            store.state(cid, 'running')
+            store.import_leads('leads.json', b'[{"id":123,"username":"current_user","first_name":"Maria"}]', cid=cid)
+            delivery = store.claim(cid, group['id'])
+            store.finish(delivery['id'], 'unknown', 'Cannot send requests while disconnected')
+            gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+            client = AsyncMock()
+            client.get_input_entity.return_value = InputUser(123, 789)
+            gateway.peer = AsyncMock(return_value=(client, 'destination'))
+            sent = []
+            async def request(request):
+                kind = type(request).__name__
+                if kind == 'GetParticipantRequest':
+                    if not sent:
+                        raise UserNotParticipantError(None)
+                    store.state(cid, 'paused')
+                    return SimpleNamespace(participant=SimpleNamespace())
+                self.assertEqual(kind, 'InviteToChannelRequest')
+                self.assertTrue(any(type(call.args[0]).__name__ == 'GetParticipantRequest' for call in client.await_args_list))
+                sent.append(request.users[0].user_id)
+                return SimpleNamespace()
+            client.side_effect = request
+            await asyncio.wait_for(campaign_loop(store, cid, gateway), 2)
+            self.assertEqual(sent, [123])
+            self.assertEqual(store.snapshot()['campaigns'][0]['counts'], {'added': 1})
+            self.assertEqual([type(call.args[0]).__name__ for call in client.await_args_list],
+                ['GetParticipantRequest', 'GetParticipantRequest', 'InviteToChannelRequest', 'GetParticipantRequest'])
+
     async def test_source_scan_reuses_all_members_without_scanning_per_contact(self):
         from telethon.tl.types import User
         gateway = TelegramCampaignGateway({}, {}, ())
