@@ -2741,6 +2741,9 @@ class CampaignApiTests(unittest.TestCase):
             self.assertEqual(response.mimetype, 'text/event-stream')
             chunk = next(iter(response.response)).decode()
             self.assertIn('Segundo evento', chunk)
+            streamed = json.loads(next(line[6:] for line in chunk.splitlines() if line.startswith('data: ')))
+            self.assertEqual(streamed[-1]['lead_progress'],
+                             {'total': 0, 'completed': 0, 'remaining': 0, 'mode': 'one_group'})
             self.assertNotIn('Primeiro evento', chunk)
             self.assertNotIn('Evento privado de Bob', chunk)
         finally:

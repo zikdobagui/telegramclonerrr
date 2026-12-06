@@ -1075,6 +1075,32 @@ class CampaignStore:
         with self.db() as conn:
             return self._lead_count(conn, cid)
 
+    @staticmethod
+    def _lead_progress(conn, cid):
+        settings = json.loads(conn.execute('SELECT settings FROM campaigns WHERE id=?', (cid,)).fetchone()[0])
+        per_group = settings.get('dedup') == 'group'
+        targets = conn.execute('SELECT count(*) FROM groups WHERE campaign_id=? AND current=1', (cid,)).fetchone()[0]
+        total, completed = conn.execute('''
+            WITH selected AS (
+                SELECT DISTINCT COALESCE(l.canonical_id,l.id) AS id
+                FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
+                WHERE cl.campaign_id=?
+            ), completed AS (
+                SELECT COALESCE(l.canonical_id,l.id) AS id
+                FROM deliveries d JOIN leads l ON l.id=d.lead_id
+                JOIN selected s ON s.id=COALESCE(l.canonical_id,l.id)
+                WHERE d.campaign_id=? AND d.status='added'
+                  AND (?=0 OR EXISTS (
+                      SELECT 1 FROM groups g WHERE g.campaign_id=d.campaign_id
+                      AND g.current=1 AND g.slot=d.scope))
+                GROUP BY COALESCE(l.canonical_id,l.id)
+                HAVING count(DISTINCT d.scope)>=?
+            )
+            SELECT (SELECT count(*) FROM selected),(SELECT count(*) FROM completed)
+        ''', (cid, cid, int(per_group), max(1, targets) if per_group else 1)).fetchone()
+        return {'total': total, 'completed': completed, 'remaining': max(0, total - completed),
+                'mode': 'all_groups' if per_group else 'one_group'}
+
     def current_base_exhausted(self, cid, session_names, ignore_unknown=False):
         """Whether every currently selected identity is terminal in each runnable scope."""
         task = self.get(cid)
@@ -1645,6 +1671,7 @@ class CampaignStore:
                 task['logs_cleared_through'] = cleared['through_id'] if cleared else 0
                 task['events'] = self.present_events(conn, conn.execute('SELECT id,message,created FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 500', (cid, task['logs_cleared_through'])), cid)
                 task['counts'] = self._delivery_counts(conn, cid)
+                task['lead_progress'] = self._lead_progress(conn, cid)
                 task['execution_state'] = task['status']
                 task['execution_reason'] = ''
                 if task['status'] == 'running' and task['counts'].get('unknown') and not task['counts'].get('sending') and self.current_base_exhausted(cid, task['settings'].get('sessions', []), ignore_unknown=True):
@@ -3592,6 +3619,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                     latest = {row['campaign_id']: row for row in rows}
                     for campaign, row in latest.items():
                         row['task_counts'] = store._delivery_counts(conn, campaign)
+                        row['lead_progress'] = store._lead_progress(conn, campaign)
                 if rows:
                     cursor = rows[-1]['id']
                     yield f'id: {cursor}\ndata: {json.dumps(rows, ensure_ascii=False)}\n\n'

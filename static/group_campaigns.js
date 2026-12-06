@@ -10,6 +10,14 @@
     let selectedDescriptions = [];
     let version = 0;
     let snapshot = null;
+    const taskFromUrl = () => {
+        const value = new URL(window.location.href).searchParams.get('group_task');
+        return /^\d+$/.test(value || '') && Number(value) > 0 ? Number(value) : null;
+    };
+    let selectedTaskId = taskFromUrl();
+    let listScrollY = 0;
+    let taskLoadFailed = false;
+    const taskPanels = new Map();
     let viewInitialized = false;
     let groupActionSubmitting = false;
     const adminRepairs = new Set();
@@ -55,7 +63,13 @@
         logStream.onmessage = message => {
             const rows = JSON.parse(message.data);
             const ids = new Set(rows.map(row => row.campaign_id));
-            for (const row of rows) if (row.task_counts) taskLogCounts.set(row.campaign_id, row.task_counts);
+            for (const row of rows) {
+                if (row.task_counts) taskLogCounts.set(row.campaign_id, row.task_counts);
+                if (row.lead_progress) {
+                    for (const field of ['remaining', 'completed', 'total']) document.querySelectorAll(`[data-lead-${field}="${row.campaign_id}"]`).forEach(node => node.textContent = Number(row.lead_progress[field]).toLocaleString('pt-BR'));
+                }
+                if (row.task_counts) document.querySelectorAll(`[data-task-count="${row.campaign_id}"]`).forEach(node => node.textContent = Number(node.dataset.countKey === 'pending' ? (row.task_counts.unknown || 0) + (row.task_counts.sending || 0) : row.task_counts[node.dataset.countKey] || 0).toLocaleString('pt-BR'));
+            }
             for (const id of ids) {
                 rememberEvents(id, rows.filter(row => row.campaign_id === id));
                 updateLogs(id);
@@ -155,8 +169,18 @@
         </details>`;
     }
     async function api(path = '', options = {}) {
-        const response = await fetch('/api/group-campaigns' + path, {cache:'no-store', ...options});
-        const result = await response.json();
+        const controller = new AbortController();
+        const timeout = (!options.method || options.method === 'GET') ? setTimeout(() => controller.abort(), 30000) : null;
+        let response, result;
+        try {
+            response = await fetch('/api/group-campaigns' + path, {cache:'no-store', signal:controller.signal, ...options});
+            result = await response.json();
+        } catch (error) {
+            if (controller.signal.aborted) throw new Error('A consulta demorou demais. Clique em Atualizar para tentar novamente.');
+            throw error;
+        } finally {
+            clearTimeout(timeout);
+        }
         if (!response.ok || !result.success) {
             const error = new Error(result.error || 'Não foi possível concluir a operação');
             error.code = result.code;
@@ -167,7 +191,7 @@
     const json = (method, data) => ({method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
     function notice(message, error = false) {
         el('campaign-status').textContent = message;
-        showNotification(message, error ? 'error' : 'success');
+        if (typeof showNotification === 'function') showNotification(message, error ? 'error' : 'success');
     }
     function eventTone(message) {
         const text = String(message || '').toLocaleLowerCase('pt-BR');
@@ -252,16 +276,17 @@
         const confirmed = taskCounts ? Number(taskCounts.added || 0) : visibleConfirmed;
         const pending = taskCounts ? Number(taskCounts.unknown || 0) : shown.filter(item => item.outcome === 'unknown').length;
         const scope = taskCounts ? 'na tarefa' : query || filter.tone ? 'neste filtro' : 'neste histórico';
-        const summary = `<div class="gc-log-result ${confirmed ? 'has-success' : ''}"><strong>${confirmed ? `${confirmed} ${confirmed === 1 ? 'adição confirmada' : 'adições confirmadas'} ${scope}` : `Nenhuma adição confirmada ${scope}`}</strong><span>${pending ? `${pending} resultado(s) ainda sem confirmação. ` : ''}Somente “Adição confirmada” significa que deu certo.</span></div><div class="gc-log-stats"><small>${shown.length} registros exibidos · horário de Brasília</small></div>`;
+        const summary = `<div class="gc-log-stats"><small>${shown.length} registros · horário de Brasília</small><details class="gc-activity-summary"><summary>Sobre os resultados</summary><p>${confirmed ? `${confirmed} ${confirmed === 1 ? 'adição confirmada' : 'adições confirmadas'} ${scope}` : `Nenhuma adição confirmada ${scope}`}. ${pending ? `${pending} resultado(s) ainda sem confirmação. ` : ''}Somente “Adição confirmada” significa que deu certo.</p></details></div>`;
         const levels = {success:'Confirmado', warning:'Atenção', waiting:'Aguardando', info:'Etapa'};
-        const dateOptions = {timeZone:'America/Sao_Paulo', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false};
+        const dateOptions = {timeZone:'America/Sao_Paulo', day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false};
         return summary + `<div class="gc-log-list" role="log" aria-label="Eventos da tarefa">${shown.map(item => {
             const {event, context, account, raw, title, note, tone} = item;
             const contact = context.contact_name || '';
             const username = context.username ? '@' + context.username.replace(/^@/, '') : '';
-            const identity = contact ? `<div class="gc-log-person"><strong>${esc(contact)}</strong>${username && username !== contact ? `<span>${esc(username)}</span>` : ''}</div>` : '';
+            const identity = contact ? `<strong class="gc-log-contact">${esc(contact)}</strong>` : '';
             const destination = [context.group_name ? `Grupo: ${context.group_name}` : '', account ? `Conta: ${account}` : ''].filter(Boolean);
-            return `<article class="gc-log ${tone}"><div class="gc-log-meta"><span class="gc-log-level">${levels[tone]}</span><time datetime="${esc(new Date(event.created * 1000).toISOString())}">${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT</time></div><div class="gc-log-body">${identity}<p class="gc-log-title">${esc(title)}</p>${destination.length ? `<div class="gc-log-destination">${destination.map(value => `<span>${esc(value)}</span>`).join('')}</div>` : ''}${note ? `<span class="gc-log-note">${esc(note)}</span>` : ''}${title !== raw ? `<details class="gc-log-detail"><summary>Detalhes técnicos</summary><pre>${esc(raw)}</pre></details>` : ''}</div></article>`;
+            const details = `${username ? `<span>${esc(username)}</span>` : ''}${destination.map(value => `<span>${esc(value)}</span>`).join('')}${note ? `<p>${esc(note)}</p>` : ''}${title !== raw ? `<pre>${esc(raw)}</pre>` : ''}`;
+            return `<article class="gc-log ${tone}"><time class="gc-log-time" datetime="${esc(new Date(event.created * 1000).toISOString())}" title="${esc(new Date(event.created * 1000).toLocaleString('pt-BR', dateOptions))} BRT">${esc(new Date(event.created * 1000).toLocaleTimeString('pt-BR', {timeZone:'America/Sao_Paulo',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}))}</time><span class="gc-log-level">${levels[tone]}</span><div class="gc-log-body"><p class="gc-log-title">${identity}${identity ? '<span class="gc-log-separator"> · </span>' : ''}${esc(title)}</p>${details ? `<details class="gc-log-detail"><summary>Detalhes técnicos</summary><div class="gc-log-extra">${details}</div></details>` : ''}</div></article>`;
         }).join('')}</div>`;
     }
     function reveal(id) {
@@ -275,16 +300,68 @@
             el('campaign-view-editor').toggleAttribute('aria-current', editor);
             (editor ? el('campaign-view-editor') : el('campaign-view-list')).setAttribute('aria-current', 'page');
         }
+        applyTaskView();
         if (target.tagName === 'DETAILS') target.open = true;
         target.scrollIntoView({behavior:'smooth', block:'start'});
     }
-    function filterTasks() {
+    function applyTaskPanel(task) {
+        const id = Number(task.dataset.taskId);
+        const active = taskPanels.get(id) || 'activity';
+        for (const [name, selector] of [['activity','.gc-history'],['groups','.gc-group-list'],['settings','.gc-controls']]) {
+            const panel = task.querySelector(selector);
+            panel.id = `task-${id}-${name}`;
+            panel.hidden = name !== active;
+            panel.open = name === active;
+            panel.setAttribute('role', 'tabpanel');
+            panel.setAttribute('aria-labelledby', `task-${id}-${name}-tab`);
+            panel.querySelector('summary').tabIndex = -1;
+            const button = task.querySelector(`[data-task-panel="${name}"]`);
+            button.setAttribute('aria-selected', String(name === active));
+            button.tabIndex = name === active ? 0 : -1;
+        }
+    }
+    function applyTaskView() {
+        const detail = selectedTaskId !== null && !el('campaign-monitor').hidden;
+        el('comingSoon').classList.toggle('gc-detail-mode', detail);
+        const navigation = el('campaign-task-navigation');
+        if (navigation) navigation.hidden = !detail;
         const query = el('campaign-task-search').value.trim().toLocaleLowerCase('pt-BR');
         const status = el('campaign-task-filter').value;
         const tasks = [...el('campaign-list').querySelectorAll('.gc-task')];
-        tasks.forEach(task => { task.hidden = !task.dataset.search.includes(query) || Boolean(status && task.dataset.status !== status); });
-        el('campaign-filter-empty').hidden = !tasks.length || tasks.some(task => !task.hidden);
+        tasks.forEach(task => {
+            const selected = Number(task.dataset.taskId) === selectedTaskId;
+            task.hidden = detail ? !selected : !task.dataset.search.includes(query) || Boolean(status && task.dataset.status !== status);
+            const disclosure = task.querySelector('.gc-task-disclosure');
+            disclosure.open = detail && selected;
+            const heading = task.querySelector('.gc-task-row');
+            heading.tabIndex = detail ? -1 : 0;
+            heading.setAttribute('aria-label', detail ? task.querySelector('h3').textContent : 'Abrir tarefa ' + task.querySelector('h3').textContent);
+            if (detail && selected) applyTaskPanel(task);
+        });
+        el('campaign-filter-empty').hidden = detail || !tasks.length || tasks.some(task => !task.hidden);
     }
+    function selectTask(id, navigate = true) {
+        if (id !== null && !snapshot?.campaigns.some(task => task.id === id)) return;
+        if (selectedTaskId === null && id !== null) listScrollY = window.scrollY;
+        selectedTaskId = id;
+        if (navigate) {
+            const url = new URL(window.location.href);
+            if (id === null) url.searchParams.delete('group_task');
+            else url.searchParams.set('group_task', String(id));
+            window.history.pushState(window.history.state, '', url);
+        }
+        applyTaskView();
+        if (id !== null) {
+            const task = el('campaign-list').querySelector(`[data-task-id="${id}"]`);
+            task.querySelector('.gc-history').open = true;
+            el('campaign-task-back').focus({preventScroll:true});
+            el('campaign-monitor').scrollIntoView({block:'start', behavior:'instant'});
+        } else {
+            window.scrollTo({top:listScrollY, behavior:'instant'});
+            el('campaign-task-search').focus({preventScroll:true});
+        }
+    }
+    function filterTasks() { applyTaskView(); }
     function customGroupNames() {
         return el('campaign-names').value.split(/\r?\n/).map(name => name.trim()).filter(Boolean);
     }
@@ -412,18 +489,29 @@
             const data = await api();
             if (current !== version) return;
             snapshot = data;
+            if (taskLoadFailed) el('campaign-status').textContent = '';
+            taskLoadFailed = false;
             if (!viewInitialized) {
                 reveal(data.campaigns.length ? 'campaign-monitor' : 'campaign-builder');
             }
             el('campaign-task-summary').textContent = `${data.campaigns.length} tarefa(s) · ${data.campaigns.filter(task => task.status === 'running').length} em execução`;
+            const overview = el('campaign-overview');
+            const totals = data.campaigns.reduce((sum, task) => ({
+                running: sum.running + Number(task.status === 'running'),
+                added: sum.added + (task.counts.added || 0),
+                pending: sum.pending + (task.counts.unknown || 0) + (task.counts.sending || 0)
+            }), {running: 0, added: 0, pending: 0});
+            if (overview) overview.innerHTML = `<div><span>Tarefas</span><strong>${data.campaigns.length}</strong><small>no seu painel</small></div><div><span>Em execução</span><strong>${totals.running}</strong><small>tarefas ativas</small></div><div><span>Adições confirmadas</span><strong>${totals.added.toLocaleString('pt-BR')}</strong><small>histórico das tarefas</small></div><div><span>Sem confirmação</span><strong>${totals.pending.toLocaleString('pt-BR')}</strong><small>resultados a verificar</small></div>`;
             // Preserve forms while the user is editing a group.
             if (groupActionSubmitting || (el('campaign-list').contains(document.activeElement) && document.activeElement.matches('input')) || [...el('campaign-list').querySelectorAll('input[name="password"]')].some(input => input.value)) return;
+            const firstTaskRender = !el('campaign-list').querySelector('.gc-task');
             const openDetails = new Set([...el('campaign-list').querySelectorAll('details[open][data-detail]')].map(detail => detail.dataset.detail));
             const logScroll = new Map([...el('campaign-list').querySelectorAll('.gc-history')].map(history => [history.dataset.detail, history.querySelector('.gc-log-list')?.scrollTop || 0]));
             el('campaign-list').innerHTML = data.campaigns.map(task => {
                 const busy = (data.active_worker_ids || []).includes(task.id) || task.status === 'running';
                 const adminRepairBlocked = busy;
                 const counts = task.counts;
+                const leadProgress = task.lead_progress || {total: task.lead_count || 0, remaining: null, completed: null};
                 taskLogCounts.set(task.id, counts);
                 rememberEvents(task.id, task.events, task.logs_cleared_through || 0);
                 const perGroup = task.settings.limit_scope === 'group';
@@ -433,30 +521,30 @@
                 const sessionWaits = task.session_waits || [];
                 const readySessions = Math.max(0, (task.settings.sessions || []).length - sessionWaits.length);
                 const spamAlert = sessionWaits.length ? `<details class="gc-alert gc-session-alert" data-detail="waits-${task.id}"><summary>⚠️ ${readySessions} livres · ${sessionWaits.length} em espera <span>Ver detalhes</span></summary><p>A tarefa ignora sessões em espera e continua com as que estão livres. Se todas estiverem limitadas, ela retoma automaticamente após o prazo. Contas congeladas exigem revisão manual.</p><ul>${sessionWaits.map(wait => `<li><strong>${esc(wait.name)}</strong> — ${esc(wait.requires_review ? 'precisa de revisão manual no Telegram (sem prazo automático)' : 'disponível novamente em ' + new Date(wait.until * 1000).toLocaleString('pt-BR', {timeZone:'America/Sao_Paulo'}) + ' BRT')}${wait.kind ? ` · ${esc(wait.kind)}` : ''}${wait.reason ? ` · ${esc(wait.reason)}` : ''}</li>`).join('')}</ul></details>` : `<p class="gc-session-summary">${(task.settings.sessions || []).length} sessões configuradas · nenhuma em espera</p>`;
-                return `<section class="card task-card-modern gc-task" data-status="${esc(task.status)}" data-search="${esc((task.name + ' #' + task.id).toLocaleLowerCase('pt-BR'))}">
+                return `<section class="card task-card-modern gc-task" data-task-id="${task.id}" data-status="${esc(task.status)}" data-search="${esc((task.name + ' #' + task.id).toLocaleLowerCase('pt-BR'))}">
                     <details class="gc-task-disclosure" data-detail="task-${task.id}">
                     <summary class="gc-task-row">
                         <span class="gc-row-name"><span class="gc-task-id">#${task.id} · ${task.groups.length} grupos</span><h3>${esc(task.name)}</h3></span>
                         <span class="gc-badge ${esc(task.execution_state === 'reconciling' ? 'warming' : task.status)}">${esc(task.execution_state === 'reconciling' ? 'Verificando resultados' : labels[task.status] || task.status)}</span>
-                        <span class="gc-row-progress"><span>${dailyAdded.toLocaleString('pt-BR')} / ${dailyGoal.toLocaleString('pt-BR')} <small>· ${percent(dailyAdded, dailyGoal)}%</small></span><progress max="${Math.max(1, dailyGoal)}" value="${Math.min(dailyAdded, dailyGoal)}" aria-label="Meta do ciclo de ${esc(task.name)}"></progress></span>
-                        ${clockRow(task, dailyAdded, dailyGoal)}
+                        <span class="gc-row-progress"><span>${dailyAdded.toLocaleString('pt-BR')} / ${dailyGoal.toLocaleString('pt-BR')} <small>neste ciclo · ${percent(dailyAdded, dailyGoal)}%</small></span><progress max="${Math.max(1, dailyGoal)}" value="${Math.min(dailyAdded, dailyGoal)}" aria-label="Meta do ciclo de ${esc(task.name)}"></progress></span>
+
                         <span class="gc-row-indicator" title="${sessionWaits.length} sessões em espera${task.error ? ' · Tarefa com erro' : ''}">${task.error ? 'Erro' : sessionWaits.length ? '⚠ ' + sessionWaits.length : ''}</span>
-                        <span class="gc-row-toggle" aria-hidden="true">⌄</span>
+                        <span class="gc-row-toggle" aria-hidden="true">→</span>
                     </summary>
-                    <div class="gc-task-head"><div class="gc-task-actions">
-                    ${task.status === 'running' ? `<button class="btn btn-warning" data-action="pause" data-id="${task.id}">Pausar tarefa</button>` : `<button class="btn btn-primary" data-action="start" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>Iniciar tarefa</button>`}
-                    <button class="btn btn-primary" data-action="edit" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>Editar tarefa</button>
-                    <button type="button" class="btn btn-primary" data-action="copy-links" data-id="${task.id}" ${task.groups.some(group => groupShareLink(group)) ? '' : 'disabled'} title="Copiar nomes e links dos grupos desta tarefa">Copiar nomes e links</button>
-                    <button class="btn btn-danger" data-action="delete" data-id="${task.id}" ${busy ? 'disabled' : ''}>Excluir tarefa</button></div></div>
                     <div class="gc-task-body">
-                    <div class="gc-task-meta"><span><i class="fas fa-users" aria-hidden="true"></i> ${task.groups.length} grupos</span><span><i class="fas fa-address-book" aria-hidden="true"></i> <strong class="gc-task-lead-count">${(task.active_lead_count ?? task.lead_count ?? 0).toLocaleString('pt-BR')}</strong> contatos na lista</span><span>${task.settings.sessions.length} sessões · ${task.settings.sessions.length > 1 ? 'simultâneo' : 'individual'}</span><span title="${esc((task.active_sessions || []).join(', '))}">${(task.active_sessions || []).length} em andamento</span></div>
-                    <div class="gc-daily-overview">${progress(dailyAdded, dailyGoal, 'Meta do ciclo · 24h')}<div class="gc-focus"><span class="gc-eyebrow">Próximo destino</span><strong>${dailyGoal > 0 && dailyAdded >= dailyGoal ? 'Meta do ciclo batida' : focus ? esc(focus.title) : 'Distribuição entre grupos'}</strong></div></div>
-                    ${spamAlert}
+                    <div class="gc-task-actionbar"><div class="gc-task-actions">${task.status === 'running' ? `<button class="btn btn-warning" data-action="pause" data-id="${task.id}">Pausar tarefa</button>` : `<button class="btn btn-primary" data-action="start" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>Iniciar tarefa</button>`}<button type="button" class="btn gc-edit-task" data-action="edit" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''} title="${busy ? 'Pause a tarefa e aguarde a operação atual terminar para editar' : 'Editar nome, sessões, metas e contatos'}">Editar tarefa</button><button type="button" class="btn" data-action="copy-links" data-id="${task.id}" ${task.groups.some(group => groupShareLink(group)) ? '' : 'disabled'}>Copiar links</button></div>${busy ? '<small>Pause para editar as configurações.</small>' : ''}</div>
+                    <div class="gc-operation-summary">
+                        <div class="gc-remaining"><span>Contatos restantes</span><strong data-lead-remaining="${task.id}">${leadProgress.remaining == null ? '—' : leadProgress.remaining.toLocaleString('pt-BR')}</strong><small><b data-lead-completed="${task.id}">${leadProgress.completed == null ? '—' : leadProgress.completed.toLocaleString('pt-BR')}</b> concluídos de <b data-lead-total="${task.id}">${leadProgress.total.toLocaleString('pt-BR')}</b> contatos</small><small>${task.settings.dedup === 'group' ? 'Baixa após confirmar em todos os grupos.' : 'Baixa a cada adição confirmada.'}</small></div>
+                        <div class="gc-current-destination"><span>Próximo grupo</span><strong>${focus ? esc(focus.title) : dailyGoal > 0 && dailyAdded >= dailyGoal ? 'Meta do ciclo concluída' : 'Distribuição entre grupos'}</strong><small>${task.settings.sessions.length} sessões · ${(task.active_sessions || []).length} em andamento${sessionWaits.length ? ` · ${sessionWaits.length} em espera` : ''}</small><small>Intervalo de ${task.settings.delay_min ?? task.settings.delay ?? 60} a ${task.settings.delay_max ?? task.settings.delay ?? 60}s por sessão</small></div>
+                        <div class="gc-result-totals"><div><span>Adições confirmadas</span><strong data-task-count="${task.id}" data-count-key="added">${counts.added || 0}</strong></div><div><span>Não adicionados</span><strong data-task-count="${task.id}" data-count-key="failed">${counts.failed || 0}</strong></div><div><span>Sem confirmação</span><strong data-task-count="${task.id}" data-count-key="pending">${(counts.unknown || 0) + (counts.sending || 0)}</strong></div><div><span>Duplicados</span><strong data-task-count="${task.id}" data-count-key="skipped">${counts.skipped || 0}</strong></div></div>
+                    </div>
+                    ${sessionWaits.length ? spamAlert : ''}
                     ${task.execution_reason ? `<div class="gc-alert gc-execution-notice" role="status"><strong>Verificando resultados anteriores</strong><p>${esc(task.execution_reason)}</p></div>` : ''}
-                    <p class="gc-history-help">Histórico da lista nesta tarefa · a meta acima considera apenas o ciclo atual de 24h.</p>
-                    <div class="task-queue-summary gc-task-stats"><div><strong>${counts.added || 0}</strong><span>Adicionados</span></div><div><strong>${counts.failed || 0}</strong><span>Não adicionados</span></div><div><strong>${counts.skipped || 0}</strong><span>Duplicados ignorados</span></div><div><strong>${(counts.unknown || 0) + (counts.sending || 0)}</strong><span>Sem confirmação</span></div></div>
+                    <nav class="gc-task-panel-nav" role="tablist" aria-label="Seções da tarefa">${[['activity','Atividade'],['groups','Grupos de destino'],['settings','Contatos e configurações']].map(([name,label]) => `<button type="button" role="tab" id="task-${task.id}-${name}-tab" data-task-panel="${name}" aria-controls="task-${task.id}-${name}" aria-selected="${name === (taskPanels.get(task.id) || 'activity')}">${label}</button>`).join('')}</nav>
                     ${task.error ? `<p class="gc-alert" role="alert">${esc(task.error)}</p>` : ''}
+                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Adições confirmadas'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id), counts)}</div></details>
                     <details class="gc-controls" data-detail="controls-${task.id}"><summary>Contatos e configurações <span>${task.lead_count || 0} contatos · delay ${task.settings.delay_min ?? task.settings.delay ?? 60}–${task.settings.delay_max ?? task.settings.delay ?? 60}s</span></summary><div class="gc-controls-body">
+                    <div class="gc-secondary-actions">                    <button class="btn btn-danger" data-action="delete" data-id="${task.id}" ${busy ? 'disabled' : ''}>Excluir tarefa</button></div>
                     <p class="info">${task.lead_source || task.lead_count ? `Arquivo desta tarefa: <strong>${esc(task.lead_source?.filename || 'Base de leads salva')}</strong> · ${task.active_lead_count ?? task.lead_count} contatos ativos · ${task.excluded_lead_count || 0} removidos da base ativa por referência inválida ou conta desativada` : 'Esta tarefa está sem arquivo próprio. Importe os contatos para habilitar as adições; a lista compartilhada antiga não será usada.'}</p>
                     <button type="button" class="btn btn-primary" data-action="import-leads" data-id="${task.id}" ${busy ? 'disabled' : ''}>Importar arquivo desta tarefa</button><a class="btn btn-primary gc-export-leads" href="/api/group-campaigns/${task.id}/leads/export" download="leads-tarefa-${task.id}.json">Exportar base limpa (JSON)</a><small>Importe este JSON em outro login. Contas desativadas são excluídas; referências não resolvidas e o arquivo original são preservados.</small>
 
@@ -465,9 +553,10 @@
                     <form data-settings="${task.id}" class="gc-upload gc-delay-settings"><div class="form-group"><label>Delay mínimo (segundos)<input name="delay_min" type="number" min="1" max="3600" required value="${task.settings.delay_min ?? task.settings.delay ?? 60}" ${busy ? 'disabled' : ''}></label></div><div class="form-group"><label>Delay máximo (segundos)<input name="delay_max" type="number" min="1" max="3600" required value="${task.settings.delay_max ?? task.settings.delay ?? 60}" ${busy ? 'disabled' : ''}></label></div><button class="btn btn-primary" ${busy ? 'disabled' : ''}>Salvar delay</button></form><small>Pause a tarefa para ajustar. Para delay fixo, informe o mesmo valor nos dois campos. No modo simultâneo, o intervalo vale por sessão. O tempo de resposta e as esperas exigidas pelo Telegram continuam valendo.</small>
                     ${task.settings.limit_scope === 'task' ? `<form data-settings="${task.id}" class="gc-upload"><div class="form-group"><label>Limite por ciclo de 24h de todos os grupos juntos<input name="daily_limit" type="number" value="${task.settings.daily_limit}" min="1" max="10000" required ${busy ? 'disabled' : ''}></label></div><button class="btn btn-primary" ${busy ? 'disabled' : ''}>Salvar limite</button></form>` : ''}
                     <p class="info gc-note">${counts.unresolved || 0} referências não resolvidas preservadas · ${task.settings.warming ? 'Com aquecimento' : 'Sem aquecimento'} · ${task.settings.dedup === 'task' ? 'Um grupo por lead' : 'Uma vez por grupo'}</p>
-                    </div></details>
                     ${task.groups.some(group => group.channel_id && group.creator) ? `<div class="gc-admin-repair"><button type="button" class="btn btn-primary" data-action="repair-admins" data-id="${task.id}" ${adminRepairBlocked || adminRepairs.has(task.id) ? 'disabled' : ''}>${adminRepairs.has(task.id) ? 'Atualizando administradores…' : 'Dar admin total em todos os grupos'}</button>${adminRepairBlocked && !adminRepairs.has(task.id) ? '<small>Pause esta tarefa e aguarde o executor dela parar.</small>' : ''}</div>` : ''}
-                    <details class="gc-group-list" data-detail="groups-${task.id}"><summary>Ver grupos da tarefa <span class="gc-badge">${task.groups.length}</span></summary><div class="gc-group-grid">
+                    </div></details>
+
+                    <details class="gc-group-list" data-detail="groups-${task.id}"><summary>Grupos de destino <span class="gc-badge">${task.groups.length}</span></summary><div class="gc-group-grid">
                     ${task.groups.map(group => `<details class="gc-group ${group.status === 'error' ? 'gc-group-error' : ''} ${focus?.id === group.id ? 'gc-focused' : ''}" data-detail="group-${group.id}">
                         <summary><span><span class="gc-group-title">${esc(group.title)}</span><small>${group.members?.count != null ? `${Number(group.members.count).toLocaleString('pt-BR')} membros no grupo · ` : ''}${group.added} adicionados pela tarefa · cota usada no ciclo: ${group.today}${task.settings.limit_scope === 'group' ? '/' + group.daily_limit : ''}</small>${group.status === 'error' ? `<span class="gc-group-error-message" role="status">${esc(group.review_label || 'Grupo indisponível')}: ${esc(group.error || 'Revise o acesso e as permissões deste grupo.')}</span>` : ''}${perGroup ? progress(group.today_added || 0, group.daily_limit, 'Meta do grupo · 24 horas') : ''}${group.quota_resets_at ? `<small>Ciclo renova em ${esc(new Date(group.quota_resets_at * 1000).toLocaleString('pt-BR'))}</small>` : '<small>O ciclo de 24h começa na primeira tentativa.</small>'}${group.unconfirmed ? `<small class="gc-reserved">${group.unconfirmed} sem confirmação · não bloqueiam novas adições</small>` : ''}${group.today > (group.today_added || 0) ? `<small class="gc-reserved">${group.today - (group.today_added || 0)} vaga(s) reservada(s) por envios em andamento</small>` : ''}</span><span class="gc-badge ${esc(group.status)}">${esc(group.status === 'error' ? group.review_label || 'Grupo indisponível' : labels[group.status] || group.status)}</span><i class="fas fa-chevron-down" aria-hidden="true"></i></summary>
                         <div class="gc-group-content">
@@ -483,20 +572,33 @@
                             <button class="btn btn-primary" name="action" value="replace" ${busy ? 'disabled' : ''}>Substituir grupo</button><button class="btn btn-primary" name="action" value="replace-banned" ${busy ? 'disabled' : ''}>Trocar grupo banido</button><small>A troca afeta apenas este grupo da tarefa. O grupo anterior não será excluído do Telegram.</small></details>
                         </form>${ownershipControls(task, group, busy)}${deletionControls(task, group, busy)}</div>
                     </details>`).join('')}</div></details>
-                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><p class="gc-history-help">Resultados em horário de Brasília (BRT). Mais recentes primeiro.</p><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Adições confirmadas'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id), counts)}</div></details>
+
                     </div>
                     </details>
                 </section>`;
             }).join('') || '<div class="gc-empty"><i class="fas fa-layer-group" aria-hidden="true"></i><h3>Sua primeira tarefa começa aqui</h3><p>Escolha os grupos e as sessões. Depois de salvar, ela aparecerá neste espaço.</p><button class="btn btn-primary" type="button" data-reveal="campaign-builder">Criar minha primeira tarefa</button></div>';
+            if (selectedTaskId !== null && !data.campaigns.some(task => task.id === selectedTaskId)) {
+                selectedTaskId = null;
+                const url = new URL(window.location.href);
+                url.searchParams.delete('group_task');
+                window.history.replaceState(window.history.state, '', url);
+                el('campaign-status').textContent = 'Esta tarefa não está mais disponível. Você voltou à lista.';
+            }
             updateClocks();
-            filterTasks();
             el('campaign-list').querySelectorAll('details[data-detail]').forEach(detail => detail.open = openDetails.has(detail.dataset.detail));
+            applyTaskView();
+            if (firstTaskRender && selectedTaskId !== null) el('campaign-list').querySelector(`[data-task-id="${selectedTaskId}"] .gc-history`).open = true;
             el('campaign-list').querySelectorAll('.gc-history').forEach(history => {
                 const list = history.querySelector('.gc-log-list');
                 if (list) list.scrollTop = logScroll.get(history.dataset.detail) || 0;
             });
         } catch (error) {
+            if (current !== version) return;
+            taskLoadFailed = true;
+            console.error('Falha ao carregar tarefas de grupos:', error);
             el('campaign-status').textContent = error.message;
+            el('campaign-task-summary').textContent = 'Não foi possível carregar as tarefas. Clique em Atualizar para tentar novamente.';
+            if (!el('campaign-list').children.length) el('campaign-list').innerHTML = '<p class="gc-alert" role="alert">As tarefas não foram carregadas. Use Atualizar para tentar novamente.</p>';
         }
     }
     async function submit(form, work) {
@@ -505,10 +607,55 @@
         try { await work(); } catch (error) { notice(error.message, true); }
         finally { buttons.forEach(button => button.disabled = false); }
     }
-    document.addEventListener('DOMContentLoaded', () => {
+    function initializeCampaigns() {
+        if (!el('comingSoon') || el('comingSoon').dataset.campaignInitialized) return;
+        el('comingSoon').dataset.campaignInitialized = 'true';
+        // A browser can still have the previous HTML when updated JS arrives.
+        // Build the new navigation before registering its event handlers.
+        if (!el('campaign-task-navigation')) {
+            const navigation = document.createElement('nav');
+            navigation.id = 'campaign-task-navigation';
+            navigation.className = 'gc-task-navigation';
+            navigation.hidden = true;
+            navigation.setAttribute('aria-label', 'Navegação da tarefa');
+            navigation.innerHTML = '<button type="button" id="campaign-task-back" class="btn">← Todas as tarefas</button><span>Painel da tarefa</span>';
+            el('campaign-monitor').prepend(navigation);
+        }
         el('comingSoon').addEventListener('click', event => {
             const button = event.target.closest('[data-reveal]');
-            if (button) reveal(button.dataset.reveal);
+            if (button) {
+                if (button.dataset.reveal === 'campaign-monitor' && selectedTaskId !== null) selectTask(null);
+                reveal(button.dataset.reveal);
+            }
+            const panelButton = event.target.closest('[data-task-panel]');
+            if (panelButton) {
+                const task = panelButton.closest('.gc-task');
+                taskPanels.set(Number(task.dataset.taskId), panelButton.dataset.taskPanel);
+                applyTaskPanel(task);
+            }
+            const panelHeading = event.target.closest('.gc-history > summary, .gc-controls > summary, .gc-group-list > summary');
+            if (panelHeading && selectedTaskId !== null) event.preventDefault();
+            const row = event.target.closest('.gc-task-row');
+            if (row) {
+                event.preventDefault();
+                if (selectedTaskId === null) selectTask(Number(row.closest('.gc-task').dataset.taskId));
+            }
+        });
+        el('comingSoon').addEventListener('keydown', event => {
+            const button = event.target.closest('[data-task-panel]');
+            if (!button || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+            event.preventDefault();
+            const buttons = [...button.closest('[role="tablist"]').querySelectorAll('[role="tab"]')];
+            const index = buttons.indexOf(button);
+            const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+            buttons[next].click();
+            buttons[next].focus();
+        });
+        el('campaign-task-back').addEventListener('click', () => selectTask(null));
+        window.addEventListener('popstate', () => {
+            const next = taskFromUrl();
+            if (snapshot) selectTask(next, false);
+            else selectedTaskId = next;
         });
         el('campaign-new').addEventListener('click', async () => {
             if (savingTask) return;
@@ -843,10 +990,13 @@
             await load();
             loadSessions().catch(error => notice(error.message, true));
         });
+        if (selectedTaskId !== null && !el('comingSoon').classList.contains('active')) document.querySelector('[data-tab="comingSoon"]').click();
         if (el('comingSoon').classList.contains('active')) {
             load();
             loadSessions().catch(error => notice(error.message, true));
         }
         setInterval(() => { if (el('comingSoon').classList.contains('active')) load(); }, 10000);
-    });
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeCampaigns, {once:true});
+    else initializeCampaigns();
 })();

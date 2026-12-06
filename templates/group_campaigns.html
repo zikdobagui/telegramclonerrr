@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="{{ url_for('static', filename='group_campaigns.css') }}?v={{ app_version }}-{{ app_commit }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='group_campaigns.css') }}?v={{ app_version }}-{{ app_commit }}-task-view-3">
 <div class="tab-content gc-workspace" id="comingSoon">
     <header class="gc-workspace-header">
         <div><span class="gc-eyebrow">AUTOMAÇÃO DE GRUPOS</span><h2>Tarefas de grupos</h2><p>Suas tarefas em execução continuam no servidor, mesmo com o navegador fechado ou o PC desligado.</p></div>
@@ -49,7 +49,9 @@
         </form>
     </section>
     <section id="campaign-monitor" class="card gc-monitor">
-        <div class="gc-monitor-heading"><div><h3>Suas operações</h3><p id="campaign-task-summary">Carregando tarefas…</p></div><button type="button" class="btn" id="campaign-refresh"><i class="fas fa-sync" aria-hidden="true"></i> Atualizar</button></div>
+        <nav id="campaign-task-navigation" class="gc-task-navigation" aria-label="Navegação da tarefa" hidden><button type="button" id="campaign-task-back" class="btn">← Todas as tarefas</button><span>Painel da tarefa</span></nav>
+        <div class="gc-monitor-heading"><div><h3>Visão geral</h3><p id="campaign-task-summary">Carregando tarefas…</p></div><button type="button" class="btn" id="campaign-refresh"><i class="fas fa-sync" aria-hidden="true"></i> Atualizar</button></div>
+        <div id="campaign-overview" class="gc-overview" aria-label="Resumo das tarefas"><p>Carregando resumo…</p></div>
         <div class="gc-list-toolbar"><div class="gc-search-field"><i class="fas fa-search" aria-hidden="true"></i><input id="campaign-task-search" type="search" placeholder="Buscar pelo nome ou número da tarefa" aria-label="Buscar tarefa"></div><select id="campaign-task-filter" aria-label="Filtrar tarefas por status"><option value="">Todos os status</option><option value="running">Em execução</option><option value="paused">Pausadas</option></select></div>
         <div id="campaign-filter-empty" class="gc-empty" hidden>Nenhuma tarefa corresponde à busca.</div><div id="campaign-list"></div>
     </section>

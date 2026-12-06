@@ -434,3 +434,221 @@ body #comingSoon.gc-workspace .gc-task .gc-log p {font-family:inherit;font-size:
 #comingSoon .gc-log-person span {font-size:12px;color:#94a3b8;}
 #comingSoon .gc-log-destination {display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:7px;color:#b3bdcd;font-size:12px;overflow-wrap:anywhere;}
 body #comingSoon.gc-workspace .gc-task .gc-log.success .gc-log-title {color:#6ee7b7;font-weight:650;}
+/* Operations layout: overview, cycle, activity, then configuration. */
+body #comingSoon.gc-workspace {--gc-line:#293346;--gc-panel:#111722;--gc-raised:#171f2d;--gc-text:#edf2fa;--gc-muted:#a8b5c9;--gc-accent:#51d9b0;}
+body #comingSoon.gc-workspace .gc-workspace-header {background:transparent;border:0;border-left:0;padding:8px 0 24px;margin-bottom:0;}
+body #comingSoon.gc-workspace .gc-workspace-header h2 {font-size:26px!important;letter-spacing:-.6px;}
+body #comingSoon.gc-workspace .gc-workspace-nav {margin-bottom:26px;}
+body #comingSoon.gc-workspace .gc-view-button[aria-current] {background:transparent;color:var(--gc-accent);}
+body #comingSoon.gc-workspace :is(#campaign-new,#campaign-save-button,[data-action=start]) {background:#51d9b0!important;color:#09241c!important;border-color:#51d9b0!important;}
+body #comingSoon.gc-workspace .gc-overview {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:22px;border-block:1px solid var(--gc-line);padding:20px 0;gap:20px;}
+body #comingSoon.gc-workspace .gc-overview > div {min-width:0;border-right:1px solid var(--gc-line);padding-inline:4px 20px;}
+body #comingSoon.gc-workspace .gc-overview > div:last-child {border:0;}
+body #comingSoon.gc-workspace .gc-overview span {display:block;color:var(--gc-muted);font-size:12px;margin-bottom:8px;}
+body #comingSoon.gc-workspace .gc-overview strong {display:block;font-size:29px;letter-spacing:-1px;font-variant-numeric:tabular-nums;line-height:1.2;}
+body #comingSoon.gc-workspace .gc-overview small {font-size:11px;margin-top:5px;}
+body #comingSoon.gc-workspace .gc-overview > div:nth-child(3) strong {color:#51d9b0;}
+body #comingSoon.gc-workspace .gc-overview > div:nth-child(4) strong {color:#f3c76a;}
+body #comingSoon.gc-workspace .gc-monitor-heading {padding-bottom:14px;}
+body #comingSoon.gc-workspace .gc-list-toolbar {padding:0;border:0;background:transparent;gap:10px;margin-bottom:18px;}
+body #comingSoon.gc-workspace .gc-search-field {background:var(--gc-panel);}
+body #comingSoon.gc-workspace #campaign-list {gap:14px;}
+body #comingSoon.gc-workspace #campaign-list > .gc-task {border-radius:12px!important;}
+body #comingSoon.gc-workspace .gc-task-row {min-height:92px;padding:18px 20px;grid-template-columns:minmax(180px,1.5fr) minmax(100px,.7fr) minmax(140px,1fr) minmax(160px,1fr) 24px 16px;gap:18px;}
+body #comingSoon.gc-workspace .gc-task-row:hover {background:rgba(148,163,184,.035);}
+body #comingSoon.gc-workspace .gc-row-name h3 {font-size:16px!important;line-height:1.4;margin:5px 0 0!important;overflow-wrap:anywhere;}
+body #comingSoon.gc-workspace .gc-task-id {letter-spacing:.7px;font-size:10px;}
+body #comingSoon.gc-workspace .gc-task-row .gc-badge {white-space:normal;line-height:1.5;text-align:center;}
+body #comingSoon.gc-workspace .gc-task-disclosure[open] > .gc-task-row {border-bottom:1px solid var(--gc-line);}
+body #comingSoon.gc-workspace .gc-task-head {background:transparent;padding:14px 20px;}
+body #comingSoon.gc-workspace .gc-task-actions {width:100%;justify-content:flex-start;flex-wrap:wrap;}
+body #comingSoon.gc-workspace .gc-task-actions [data-action=delete] {margin-left:auto;border-color:transparent!important;}
+body #comingSoon.gc-workspace .gc-task-body {padding:18px 20px 6px;}
+body #comingSoon.gc-workspace .gc-task-meta {gap:10px 20px;flex-wrap:wrap;padding-bottom:16px;}
+body #comingSoon.gc-workspace .gc-task .gc-daily-overview {padding:18px 0;background:transparent;border-block:1px solid var(--gc-line);border-radius:0;margin:0 0 12px;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);}
+body #comingSoon.gc-workspace .gc-focus {border-color:var(--gc-line);}
+body #comingSoon.gc-workspace .gc-task .gc-session-summary {padding:4px 0 12px;margin:0;border:0;background:transparent;}
+body #comingSoon.gc-workspace .gc-task-stats {border:0;border-radius:0;margin:0 0 14px!important;}
+body #comingSoon.gc-workspace .gc-task .gc-task-stats > div {padding:8px 16px!important;}
+body #comingSoon.gc-workspace .gc-task .gc-task-stats > div:first-child {padding-left:0!important;}
+body #comingSoon.gc-workspace .gc-task-stats strong {font-size:23px!important;}
+body #comingSoon.gc-workspace .gc-task-stats span {text-transform:none!important;letter-spacing:0!important;font-size:11px!important;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-task .gc-history {border-top:1px solid var(--gc-line);margin:6px 0 12px;padding-top:0;}
+body #comingSoon.gc-workspace .gc-history > summary > span:first-child::before {content:'▸';margin-right:9px;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-history[open] > summary > span:first-child::before {content:'▾';}
+body #comingSoon.gc-workspace .gc-task .gc-log-toolbar {background:transparent;border:0;padding:0;gap:8px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-toolbar :is(input,select) {background:var(--gc-raised);min-height:40px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-list {border:0;border-top:1px solid var(--gc-line);border-radius:0;padding:0;gap:0;max-height:420px;scrollbar-color:#44526a transparent;scrollbar-width:thin;}
+body #comingSoon.gc-workspace .gc-task .gc-log {border:0;border-left:2px solid #64748b;border-bottom:1px solid var(--gc-line);border-radius:0;padding:16px 14px;grid-template-columns:160px minmax(0,1fr);background:transparent;gap:20px;}
+body #comingSoon.gc-workspace .gc-task .gc-log.warning {background:rgba(243,199,106,.025);}
+body #comingSoon.gc-workspace .gc-task .gc-log-result {padding:12px 14px;margin:12px 0;border-radius:8px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-person strong {font-size:14px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-detail {margin-top:6px;}
+body #comingSoon.gc-workspace .gc-controls {margin-top:0;}
+body #comingSoon.gc-workspace :is(.gc-controls,.gc-group-list) > summary {color:var(--gc-muted);font-size:12px;padding:14px 0;}
+body #comingSoon.gc-workspace .gc-admin-repair {border-color:var(--gc-line);padding-top:16px;}
+body #comingSoon.gc-workspace :is(button,input,select,textarea,a,summary):focus-visible {outline:2px solid #51d9b0!important;outline-offset:3px;}
+body #comingSoon.gc-workspace .btn {min-height:40px!important;}
+body #comingSoon.gc-workspace .gc-execution-notice {border-left-color:#f3c76a;background:rgba(243,199,106,.06);padding:12px 14px;margin:8px 0 14px;}
+body #comingSoon.gc-workspace .gc-execution-notice p {margin:5px 0 0;line-height:1.6;}
+@media(max-width:1100px) {
+ body #comingSoon.gc-workspace .gc-task-row {grid-template-columns:minmax(150px,1fr) 120px minmax(120px,1fr) 16px;gap:12px;}
+ body #comingSoon.gc-workspace .gc-task-row .gc-timing {grid-column:1/4;grid-row:2;display:flex;flex-wrap:wrap;gap:6px 18px;}
+ body #comingSoon.gc-workspace .gc-row-indicator {display:none;}
+ body #comingSoon.gc-workspace .gc-row-toggle {grid-column:4;grid-row:1;}
+}
+@media(max-width:680px) {
+ body #comingSoon.gc-workspace .gc-workspace-header {gap:14px;align-items:flex-start;}
+ body #comingSoon.gc-workspace .gc-workspace-header h2 {font-size:23px!important;}
+ body #comingSoon.gc-workspace .gc-workspace-nav .gc-view-button {flex:1;justify-content:center;padding:12px 8px;}
+ body #comingSoon.gc-workspace .gc-overview {grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 12px;}
+ body #comingSoon.gc-workspace .gc-overview > div:nth-child(2) {border:0;}
+ body #comingSoon.gc-workspace .gc-overview strong {font-size:25px;}
+ body #comingSoon.gc-workspace .gc-list-toolbar {flex-direction:column;}
+ body #comingSoon.gc-workspace #campaign-task-filter {width:100%;min-height:42px;}
+ body #comingSoon.gc-workspace .gc-task-row {grid-template-columns:minmax(0,1fr) auto 16px;padding:16px;gap:12px;}
+ body #comingSoon.gc-workspace .gc-task-row .gc-badge {max-width:110px;font-size:10px;}
+ body #comingSoon.gc-workspace .gc-row-toggle {grid-column:3;}
+ body #comingSoon.gc-workspace .gc-row-progress {display:block;grid-column:1/-1;grid-row:2;}
+ body #comingSoon.gc-workspace .gc-task-row .gc-timing {grid-column:1/-1;grid-row:3;font-size:10px;}
+ body #comingSoon.gc-workspace .gc-task-body {padding:14px 16px 4px;}
+ body #comingSoon.gc-workspace .gc-task-head {padding:12px 16px;}
+ body #comingSoon.gc-workspace .gc-task-actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+ body #comingSoon.gc-workspace .gc-task-actions [data-action=delete] {margin-left:0;}
+ body #comingSoon.gc-workspace .gc-task .gc-daily-overview {grid-template-columns:1fr;gap:16px;}
+ body #comingSoon.gc-workspace .gc-task-stats {grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:12px 0!important;}
+ body #comingSoon.gc-workspace .gc-task .gc-task-stats > div {padding:6px 12px!important;}
+ body #comingSoon.gc-workspace .gc-task .gc-task-stats > div:nth-child(odd) {padding-left:0!important;}
+ body #comingSoon.gc-workspace .gc-task-stats > div:nth-child(even) {border-right:0!important;}
+ body #comingSoon.gc-workspace .gc-task .gc-log {grid-template-columns:minmax(0,1fr);gap:10px;padding:14px 12px;}
+ body #comingSoon.gc-workspace .gc-log-meta {flex-direction:row;align-items:center;flex-wrap:wrap;gap:8px 12px;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-toolbar {display:grid;grid-template-columns:1fr auto;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-toolbar input {grid-column:1/-1;width:100%;box-sizing:border-box;}
+ body #comingSoon.gc-workspace .gc-controls > summary {flex-wrap:wrap;justify-content:flex-start;gap:8px;}
+ body #comingSoon.gc-workspace .gc-controls > summary > span {width:100%;margin-left:16px;}
+}
+@media(prefers-reduced-motion:reduce) {body #comingSoon.gc-workspace *,body #comingSoon.gc-workspace *::before {animation:none!important;transition:none!important;scroll-behavior:auto!important;}}
+body #comingSoon.gc-workspace .gc-workspace-header {height:auto!important;min-height:0!important;isolation:isolate;}
+body #comingSoon.gc-workspace .gc-workspace-header > div:first-child {flex:1;min-width:0;}
+body #comingSoon.gc-workspace .gc-workspace-header > :is(.ui-energy-field,.ui-spotlight-layer) {position:absolute!important;inset:0!important;pointer-events:none!important;z-index:-1;}
+body #comingSoon.gc-workspace #campaign-new {flex-shrink:0;width:auto!important;}
+/* Quiet task cards: a single cycle meter and compact activity rows. */
+body #comingSoon.gc-workspace .gc-task-row {grid-template-columns:minmax(0,1.5fr) minmax(100px,.65fr) minmax(140px,1fr) 24px 16px;min-height:78px;padding:16px 20px;}
+body #comingSoon.gc-workspace .gc-task-row .gc-row-progress {min-width:0;}
+body #comingSoon.gc-workspace .gc-task-row .gc-row-progress small {font-size:10px;font-weight:400;}
+body #comingSoon.gc-workspace .gc-task-head {border:0;background:transparent;padding:14px 20px 0;}
+body #comingSoon.gc-workspace .gc-task-body {padding-top:12px;}
+body #comingSoon.gc-workspace .gc-task-meta {padding:0;margin:0 0 10px;gap:14px;}
+body #comingSoon.gc-workspace .gc-next-destination {font-size:12px;color:var(--gc-text);margin:0 0 18px;overflow-wrap:anywhere;}
+body #comingSoon.gc-workspace .gc-next-destination span {color:var(--gc-muted);margin-right:8px;}
+body #comingSoon.gc-workspace .gc-totals-caption {font-size:10px;color:var(--gc-muted);margin:0 0 8px;}
+body #comingSoon.gc-workspace .gc-task-stats {display:flex!important;flex-wrap:wrap;gap:8px 24px!important;}
+body #comingSoon.gc-workspace .gc-task .gc-task-stats > div {display:flex;align-items:baseline;gap:6px;border:0!important;padding:0!important;}
+body #comingSoon.gc-workspace .gc-task .gc-task-stats strong {font-size:17px!important;letter-spacing:0!important;line-height:1.5;}
+body #comingSoon.gc-workspace .gc-task .gc-task-stats span {font-size:11px!important;}
+body #comingSoon.gc-workspace .gc-task .gc-history {margin-top:18px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-toolbar {padding-bottom:4px;}
+body #comingSoon.gc-workspace .gc-task .gc-log-list {max-height:340px;}
+body #comingSoon.gc-workspace .gc-task .gc-log {position:relative;display:grid;grid-template-columns:62px 78px minmax(0,1fr);gap:12px;align-items:start;padding:13px 72px 13px 0;border:0;border-bottom:1px solid rgba(148,163,184,.1);border-radius:0;background:transparent!important;}
+body #comingSoon.gc-workspace .gc-task .gc-log-time {font-size:11px;color:var(--gc-muted);font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.8;}
+body #comingSoon.gc-workspace .gc-task .gc-log-level {background:none;padding:0;font-size:10px;letter-spacing:0;line-height:2;text-transform:none;}
+body #comingSoon.gc-workspace .gc-task .gc-log p.gc-log-title {font-size:12px;line-height:1.7;font-weight:400;margin:0;overflow-wrap:anywhere;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-task .gc-log .gc-log-contact {font-size:12px;color:var(--gc-text);font-weight:600;}
+body #comingSoon.gc-workspace .gc-log-separator {color:#64748b;}
+body #comingSoon.gc-workspace .gc-task .gc-log.success .gc-log-title {color:var(--gc-muted);font-weight:400;}
+body #comingSoon.gc-workspace .gc-task .gc-log-detail {margin:0;}
+body #comingSoon.gc-workspace .gc-task .gc-log-detail > summary {position:absolute;right:4px;top:13px;font-size:0;list-style:none;color:var(--gc-muted);padding:0 8px;min-height:26px;min-width:32px;cursor:pointer;}
+body #comingSoon.gc-workspace .gc-log-detail > summary::after {content:'···';font-size:20px;line-height:1;}
+body #comingSoon.gc-workspace .gc-log-detail[open] > summary {color:var(--gc-accent);}
+body #comingSoon.gc-workspace .gc-log-extra {padding-top:10px;font-size:11px;color:var(--gc-muted);line-height:1.6;}
+body #comingSoon.gc-workspace .gc-log-extra > span {display:block;overflow-wrap:anywhere;}
+body #comingSoon.gc-workspace .gc-task .gc-log-extra p {font-size:11px;margin:5px 0;}
+body #comingSoon.gc-workspace .gc-log-stats {justify-content:space-between;gap:8px;padding:8px 0;margin:0;}
+body #comingSoon.gc-workspace .gc-activity-summary {position:relative;font-size:11px;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-activity-summary > summary {cursor:pointer;}
+body #comingSoon.gc-workspace .gc-activity-summary > p {max-width:440px;line-height:1.6;margin:8px 0;}
+body #comingSoon.gc-workspace .gc-secondary-actions {display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;}
+body #comingSoon.gc-workspace .gc-controls > summary > span {display:none;}
+@media(max-width:680px) {
+ body #comingSoon.gc-workspace .gc-task-row {grid-template-columns:minmax(0,1fr) auto 16px;gap:10px;padding:14px 16px;}
+ body #comingSoon.gc-workspace .gc-task-row .gc-row-progress {grid-column:1/-1;grid-row:2;}
+ body #comingSoon.gc-workspace .gc-task .gc-task-stats {gap:6px 16px!important;}
+ body #comingSoon.gc-workspace .gc-task .gc-log {grid-template-columns:56px minmax(0,1fr);gap:2px 10px;padding:11px 38px 11px 0;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-time {grid-column:1;grid-row:1;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-level {grid-column:2;grid-row:1;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-body {grid-column:1/-1;grid-row:2;}
+ body #comingSoon.gc-workspace .gc-task .gc-task-actions {display:flex!important;}
+ body #comingSoon.gc-workspace .gc-task .gc-log-detail > summary {right:0;top:9px;}
+}
+body #comingSoon.gc-workspace .gc-task-overview-line {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;}
+body #comingSoon.gc-workspace .gc-task-overview-line .gc-task-meta {margin:0;}
+body #comingSoon.gc-workspace .gc-task-overview-line .gc-task-actions {width:auto;flex-shrink:0;}
+body #comingSoon.gc-workspace .gc-task .gc-controls > summary {justify-content:flex-start;}
+body #comingSoon.gc-workspace .gc-task .gc-log-stats {padding:6px 0!important;min-height:0!important;}
+@media(max-width:680px) {body #comingSoon.gc-workspace .gc-task-overview-line {align-items:flex-start;flex-wrap:wrap;}}
+/* List-to-task navigation: the selected task becomes its own workspace. */
+body #comingSoon.gc-workspace .gc-task-navigation {display:flex;align-items:center;gap:18px;padding:0 0 20px;margin-bottom:8px;border-bottom:1px solid var(--gc-line);}
+body #comingSoon.gc-workspace .gc-task-navigation > span {font-size:12px;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-task-navigation .btn {background:transparent!important;border:1px solid var(--gc-line)!important;color:var(--gc-text)!important;}
+body #comingSoon.gc-workspace.gc-detail-mode > :is(.gc-workspace-header,.gc-workspace-nav),
+body #comingSoon.gc-workspace.gc-detail-mode #campaign-monitor > :is(.gc-monitor-heading,.gc-overview,.gc-list-toolbar,#campaign-filter-empty) {display:none!important;}
+body #comingSoon.gc-workspace.gc-detail-mode #campaign-list > .gc-task {border:0!important;border-radius:0!important;background:transparent!important;overflow:visible;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row {padding:16px 0 24px;cursor:default;grid-template-columns:minmax(0,1.5fr) minmax(100px,.65fr) minmax(140px,1fr);}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row:hover {background:transparent;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row h3 {font-size:24px!important;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row :is(.gc-row-toggle,.gc-row-indicator) {display:none;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-body {padding:20px 0 0;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task .gc-log-list {max-height:520px;}
+body #comingSoon.gc-workspace:not(.gc-detail-mode) .gc-task-row {grid-template-columns:minmax(0,1.5fr) minmax(100px,.65fr) minmax(140px,1fr) 24px 16px;}
+@media(max-width:680px) {
+ body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row {grid-template-columns:minmax(0,1fr) auto;padding:12px 0 20px;}
+ body #comingSoon.gc-workspace.gc-detail-mode .gc-task-row h3 {font-size:21px!important;}
+ body #comingSoon.gc-workspace:not(.gc-detail-mode) .gc-task-row {grid-template-columns:minmax(0,1fr) auto 16px;}
+ body #comingSoon.gc-workspace.gc-detail-mode .gc-task .gc-log-list {max-height:440px;}
+ body #comingSoon.gc-workspace .gc-task-navigation {gap:12px;flex-wrap:wrap;}
+}
+/* Dedicated task workspace: actions, remaining contacts, focused section tabs. */
+body #comingSoon.gc-workspace .gc-task-actionbar {display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:24px;}
+body #comingSoon.gc-workspace .gc-task-actionbar .gc-task-actions {display:flex!important;width:auto;gap:8px;flex-wrap:wrap;}
+body #comingSoon.gc-workspace .gc-task-actionbar > small {font-size:11px;color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-task-actionbar .gc-edit-task:not(:disabled) {background:#51d9b0!important;border-color:#51d9b0!important;color:#09241c!important;}
+body #comingSoon.gc-workspace .gc-operation-summary {display:grid;grid-template-columns:minmax(170px,.9fr) minmax(0,1.2fr) minmax(210px,1fr);gap:28px;padding:24px 0;margin-bottom:24px;border-block:1px solid var(--gc-line);}
+body #comingSoon.gc-workspace .gc-operation-summary > div {min-width:0;}
+body #comingSoon.gc-workspace .gc-operation-summary > div + div {border-left:1px solid var(--gc-line);padding-left:28px;}
+body #comingSoon.gc-workspace .gc-remaining > span,body #comingSoon.gc-workspace .gc-current-destination > span {display:block;font-size:12px;color:var(--gc-muted);margin-bottom:10px;}
+body #comingSoon.gc-workspace .gc-remaining > strong {display:block;font-size:40px!important;line-height:1.1;font-weight:650;letter-spacing:-1.5px;font-variant-numeric:tabular-nums;color:var(--gc-text)!important;margin-bottom:10px;}
+body #comingSoon.gc-workspace .gc-remaining small {line-height:1.7;font-size:11px;}
+body #comingSoon.gc-workspace .gc-remaining b {font-weight:500;color:var(--gc-text);}
+body #comingSoon.gc-workspace .gc-current-destination > strong {display:block;font-size:15px!important;font-weight:600;line-height:1.6;overflow-wrap:anywhere;color:var(--gc-text)!important;margin-bottom:14px;}
+body #comingSoon.gc-workspace .gc-current-destination small {font-size:11px;line-height:1.8;}
+body #comingSoon.gc-workspace .gc-result-totals {display:grid;align-content:center;gap:12px;}
+body #comingSoon.gc-workspace .gc-result-totals > div {display:flex;justify-content:space-between;align-items:baseline;gap:12px;font-size:12px;}
+body #comingSoon.gc-workspace .gc-result-totals span {color:var(--gc-muted);}
+body #comingSoon.gc-workspace .gc-result-totals strong {font-size:17px!important;font-variant-numeric:tabular-nums;line-height:1.2;}
+body #comingSoon.gc-workspace .gc-result-totals > div:first-child strong {color:#51d9b0!important;}
+body #comingSoon.gc-workspace .gc-result-totals > div:nth-child(3) strong {color:#f3c76a!important;}
+body #comingSoon.gc-workspace .gc-task-panel-nav {display:flex;gap:24px;border-bottom:1px solid var(--gc-line);overflow:auto;scrollbar-width:thin;}
+body #comingSoon.gc-workspace .gc-task-panel-nav button {flex-shrink:0;font:inherit;font-size:12px;color:var(--gc-muted);background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:14px 0;cursor:pointer;min-height:44px;}
+body #comingSoon.gc-workspace .gc-task-panel-nav button[aria-selected=true] {color:var(--gc-text);border-bottom-color:#51d9b0;font-weight:600;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-task-body > :is(.gc-history,.gc-controls,.gc-group-list) {border:0;margin:0;padding:16px 0 0;}
+body #comingSoon.gc-workspace.gc-detail-mode :is(.gc-controls,.gc-group-list) > summary {display:none;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-history > summary {pointer-events:none;cursor:default;padding:0 0 12px;font-size:11px;min-height:0;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-history > summary > span:first-child {display:none;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-history .gc-log-list {max-height:500px;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-controls-body {padding-top:4px;}
+body #comingSoon.gc-workspace.gc-detail-mode .gc-secondary-actions {justify-content:flex-end;}
+@media(max-width:1000px) {
+ body #comingSoon.gc-workspace .gc-operation-summary {grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;}
+ body #comingSoon.gc-workspace .gc-operation-summary > .gc-result-totals {grid-column:1/-1;border-left:0;border-top:1px solid var(--gc-line);padding:18px 0 0;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:28px;}
+}
+@media(max-width:680px) {
+ body #comingSoon.gc-workspace .gc-task-actionbar {align-items:flex-start;flex-direction:column;margin-bottom:18px;gap:8px;}
+ body #comingSoon.gc-workspace .gc-task-actionbar .gc-task-actions .btn {font-size:11px!important;padding:8px 10px!important;}
+ body #comingSoon.gc-workspace .gc-operation-summary {grid-template-columns:1fr;gap:18px;padding:20px 0;}
+ body #comingSoon.gc-workspace .gc-operation-summary > div + div {border-left:0;border-top:1px solid var(--gc-line);padding:18px 0 0;}
+ body #comingSoon.gc-workspace .gc-operation-summary > .gc-result-totals {grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 20px;}
+ body #comingSoon.gc-workspace .gc-result-totals > div {flex-direction:column;gap:5px;}
+ body #comingSoon.gc-workspace .gc-task-panel-nav {gap:20px;}
+ body #comingSoon.gc-workspace .gc-task-panel-nav button {font-size:11px;}
+ body #comingSoon.gc-workspace .gc-remaining > strong {font-size:36px!important;}
+}
