@@ -3482,6 +3482,8 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         return store
 
     def start_worker(username, cid, resuming=False):
+        from telegram_runtime import require_supported_telethon
+        require_supported_telethon()
         store = store_for(username)
         task = store.get(cid)
         with guard:
