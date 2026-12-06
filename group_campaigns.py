@@ -1753,6 +1753,7 @@ class TelegramCampaignGateway:
         self.source_group_ids = {}
         self.username_retry_at = {}
         self.confirmation_details = {}
+        self.confirmation_member_pages = {}
         self.source_reference_retry_at = {}
         self.source_reference_errors = {}
 
@@ -2563,10 +2564,24 @@ class TelegramCampaignGateway:
             client, peer = await self.peer(group, name)
             user = await resolve_user(client, name)
             if user is None:
-                members = await client.get_participants(peer, limit=None)
-                for member in members:
-                    if member.id == uid:
-                        return True
+                # Share bounded, incremental scans between pending deliveries.
+                # Repeating a full group extraction for every unresolved user
+                # occupies the account and can trigger participant FloodWait.
+                key = (group.get('channel_id') or group['id'], name)
+                now = time.monotonic()
+                scan = self.confirmation_member_pages.setdefault(key, {
+                    'next_at': 0, 'offset': 0, 'seen': {}})
+                scan['seen'] = {member_id: expiry for member_id, expiry in scan['seen'].items() if expiry > now}
+                if now >= scan['next_at']:
+                    # Reserve the interval before the request, including on
+                    # timeout/failure, so the next delivery cannot repeat it.
+                    scan['next_at'] = now + 60
+                    members = await client.get_participants(peer, limit=200, offset=scan['offset'])
+                    for member in members:
+                        scan['seen'][member.id] = now + 300
+                    scan['offset'] = scan['offset'] + len(members) if len(members) == 200 else 0
+                if uid in scan['seen']:
+                    return True
                 # A missing identity in a possibly hidden/partial list does
                 # not prove absence. Only GetParticipant can release a resend.
                 return None

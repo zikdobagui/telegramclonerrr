@@ -175,3 +175,36 @@ class ClientLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
         self.assertEqual(client.await_args.args[0].participant.access_hash, 789)
         client.get_input_entity.assert_not_awaited()
+
+    async def test_pending_contacts_share_bounded_member_scan_and_advance_pages(self):
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        client = AsyncMock()
+        client.get_input_entity.side_effect = ValueError('not cached')
+        client.get_participants.side_effect = [
+            [SimpleNamespace(id=uid) for uid in range(1, 201)],
+            [SimpleNamespace(id=201)]]
+        gateway.peer = AsyncMock(return_value=(client, 'destination'))
+        group = {'id': 1, 'creator': 'one'}
+        async def check(uid):
+            return await gateway.check_delivery(group, {
+                'id': uid, 'session_name': 'one', 'lead_payload': {'id': uid}})
+        self.assertTrue(await check(123))
+        self.assertIsNone(await check(201))
+        self.assertTrue(await check(150))
+        client.get_participants.assert_awaited_once_with('destination', limit=200, offset=0)
+        gateway.confirmation_member_pages[(1, 'one')]['next_at'] = 0
+        self.assertTrue(await check(201))
+        self.assertEqual(client.get_participants.await_args.kwargs, {'limit': 200, 'offset': 200})
+        self.assertIsNone(await check(999))
+        self.assertEqual(client.get_participants.await_count, 2)
+
+    async def test_failed_member_scan_is_not_repeated_for_every_pending_contact(self):
+        gateway = TelegramCampaignGateway({}, {'one': {}}, ())
+        client = AsyncMock()
+        client.get_input_entity.side_effect = ValueError('not cached')
+        client.get_participants.side_effect = TimeoutError('slow group')
+        gateway.peer = AsyncMock(return_value=(client, 'destination'))
+        for uid in (123, 456):
+            self.assertIsNone(await gateway.check_delivery({'id': 1, 'creator': 'one'}, {
+                'id': uid, 'session_name': 'one', 'lead_payload': {'id': uid}}))
+        self.assertEqual(client.get_participants.await_count, 1)
