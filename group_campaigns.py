@@ -555,13 +555,16 @@ class CampaignStore:
         row = conn.execute('SELECT * FROM quota_cycles WHERE campaign_id=? AND scope=?', (cid, scope)).fetchone()
         if row and row['expires'] > now:
             return row['token'], row['expires']
-        legacy = not row and conn.execute('SELECT 1 FROM deliveries WHERE campaign_id=? AND day=?' + (' AND slot=?' if scope else '') + ' LIMIT 1', (cid, day_key(), scope) if scope else (cid, day_key())).fetchone()
-        if not create and not legacy:
-            return '__no_active_cycle__', None
+        legacy_day = day_key()
+        legacy = not row and conn.execute('SELECT 1 FROM deliveries WHERE campaign_id=? AND day=?' + (' AND slot=?' if scope else '') + ' LIMIT 1', (cid, legacy_day, scope) if scope else (cid, legacy_day)).fetchone()
+        # A dashboard read can already hold a WAL snapshot. Only the claim
+        # transaction, which starts with BEGIN IMMEDIATE, may migrate a cycle.
+        if not create:
+            return (legacy_day if legacy else '__no_active_cycle__'), None
         token = f'cycle:{cid}:{scope}:{now:.6f}'
         conn.execute('INSERT OR REPLACE INTO quota_cycles VALUES(?,?,?,?,?)', (cid, scope, token, now, now + 86400))
         if legacy:
-            conn.execute('UPDATE deliveries SET day=? WHERE campaign_id=? AND day=?' + (' AND slot=?' if scope else ''), (token, cid, day_key(), scope) if scope else (token, cid, day_key()))
+            conn.execute('UPDATE deliveries SET day=? WHERE campaign_id=? AND day=?' + (' AND slot=?' if scope else ''), (token, cid, legacy_day, scope) if scope else (token, cid, legacy_day))
         return token, now + 86400
 
     def reservation(self, did, name):
@@ -1229,22 +1232,19 @@ class CampaignStore:
 
     @staticmethod
     def _delivery_counts(conn, cid):
-        conn.execute('CREATE TEMP TABLE IF NOT EXISTS snapshot_selected(id INTEGER PRIMARY KEY)')
-        conn.execute('DELETE FROM snapshot_selected')
-        conn.execute("""
-            INSERT OR IGNORE INTO snapshot_selected
-            SELECT COALESCE(lead.canonical_id,lead.id)
-            FROM campaign_leads link JOIN leads lead ON lead.id=link.lead_id
-            WHERE link.campaign_id=?
-        """, (cid,))
         return dict(conn.execute("""
+            WITH selected AS (
+                SELECT DISTINCT COALESCE(lead.canonical_id,lead.id) AS id
+                FROM campaign_leads link JOIN leads lead ON lead.id=link.lead_id
+                WHERE link.campaign_id=?
+            )
             SELECT d.status,count(*)
             FROM deliveries d JOIN leads delivered ON delivered.id=d.lead_id
-            JOIN snapshot_selected selected
+            JOIN selected
               ON selected.id=COALESCE(delivered.canonical_id,delivered.id)
             WHERE d.campaign_id=?
             GROUP BY d.status
-        """, (cid,)))
+        """, (cid, cid)))
 
     def export_leads(self, cid):
         """Export only this task's selected identities, without delivery/session data."""
@@ -2311,6 +2311,7 @@ class TelegramCampaignGateway:
         from telethon.errors import UserIdInvalidError, InputUserDeactivatedError, UsernameNotOccupiedError, UsernameInvalidError
         audit = getattr(self, 'audit', lambda message: None)
         expected = int(payload['id']) if str(payload.get('id') or '').isdigit() else None
+        username_timed_out = False
 
         def checked(entity):
             if getattr(entity, 'deleted', False) is True:
@@ -2337,22 +2338,30 @@ class TelegramCampaignGateway:
                 if not refresh and not payload.get('_collect_source_only'):
                     try:
                         return checked(await asyncio.wait_for(client.get_input_entity(username), timeout=30))
+                    except TimeoutError:
+                        if not (expected or payload.get('phone')):
+                            raise
+                        # A timed-out username lookup need not consume the
+                        # rest of the contact's budget if another reference exists.
+                        self.username_retry_at[username_key] = time.time() + 30
+                        username_timed_out = True
+                        username = ''
                     except (ValueError, TypeError, KeyError, UserIdInvalidError):
                         audit(f'Sessão {name}: username ausente no cache local; consultando o Telegram diretamente.')
                 else:
                     audit(f'Sessão {name}: atualizando o username diretamente no Telegram, sem reutilizar a referência rejeitada.')
-                try:
-                    resolved = await asyncio.wait_for(client(ResolveUsernameRequest(username)), timeout=30)
-                except (UsernameNotOccupiedError, UsernameInvalidError):
-                    resolved = None
-                target_id = expected or getattr(getattr(resolved, 'peer', None), 'user_id', None)
-                for entity in (resolved.users if resolved else ()):
-                    if entity.id == target_id:
-                        return checked(entity)
-                # If the username no longer resolves, continue with exported ID/hash
-                # and the source group instead of ending resolution prematurely.
-                self.username_retry_at[username_key] = time.time() + 300
-                audit(f'Sessão {name}: username não retornou o ID esperado; consultando a origem pelo ID do contato, sem repetir a consulta ao mesmo username.')
+                if username:
+                    try:
+                        resolved = await asyncio.wait_for(client(ResolveUsernameRequest(username)), timeout=30)
+                    except (UsernameNotOccupiedError, UsernameInvalidError):
+                        resolved = None
+                    target_id = expected or getattr(getattr(resolved, 'peer', None), 'user_id', None)
+                    for entity in (resolved.users if resolved else ()):
+                        if entity.id == target_id:
+                            return checked(entity)
+                    # Keep searching the exported ID if the username changed.
+                    self.username_retry_at[username_key] = time.time() + 300
+                    audit(f'Sessão {name}: username não retornou o ID esperado; consultando o ID do contato.')
             if not refresh and not payload.get('_collect_source_only'):
                 try:
                     reference = PeerUser(expected) if expected else payload.get('phone')
@@ -2474,7 +2483,7 @@ class TelegramCampaignGateway:
                                 clear_collector(source, name)
                             self.source_scan_state.pop(scan_key, None)
                             raise
-                        if transient_request(error):
+                        if transient_request(error) or sqlite_lock_error(error):
                             raise SourceLookupPendingError(
                                 f'Consulta do grupo de origem interrompida ({type(error).__name__}: {str(error)[:180]}); a coleta será repetida antes dos convites.', 30) from error
                         # Preserve the actual failure; the next account may become collector.
@@ -2495,7 +2504,11 @@ class TelegramCampaignGateway:
 
         except TimeoutError as error:
             raise SourceLookupPendingError('A consulta de identidade excedeu o prazo; o contato foi preservado e será tentado novamente após 30s.', 30) from error
-        except (LeadReferenceInvalidError, SourceLookupPendingError, SourceReferenceInvalidError):
+        except (SourceLookupPendingError, SourceReferenceInvalidError):
+            raise
+        except LeadReferenceInvalidError as error:
+            if username_timed_out:
+                raise SourceLookupPendingError('A consulta de username demorou e as referências alternativas não resolveram o contato. Nova consulta em 30s.', 30) from error
             raise
         except (ValueError, TypeError, KeyError, UserIdInvalidError) as error:
             source = payload.get('source_group_link')
@@ -2505,6 +2518,8 @@ class TelegramCampaignGateway:
                 ('A consulta pela origem também não forneceu uma referência válida.' if source else 'O arquivo pode ter sido extraído por outra conta; informe um username válido ou um hash válido para esta conta.') +
                 source_error
             ) from error
+        if username_timed_out:
+            raise SourceLookupPendingError('A consulta de username demorou e as referências alternativas não resolveram o contato. Nova consulta em 30s.', 30)
         raise LeadReferenceInvalidError('Lead sem referência válida. Informe um username válido ou um hash válido para esta conta.')
 
     @contextual_invite
@@ -2515,8 +2530,10 @@ class TelegramCampaignGateway:
         prefix = f"Grupo {group['slot']} · sessão {name}" if 'slot' in group else f'Sessão {name}'
         reserve_identity.tracks_request_start = True
         reserve_identity.request_started = False
+        reserve_identity.preparation_stage = 'conexão ou acesso ao grupo de destino'
         audit(f'{prefix}: conectando ao grupo e resolvendo a identidade do lead.')
-        client, peer = await self.peer(group, name)
+        client, peer = await asyncio.wait_for(self.peer(group, name), timeout=30)
+        reserve_identity.preparation_stage = 'consulta da identidade do contato'
         user = await self.resolve_lead(client, name, payload)
         user_id = getattr(user, 'user_id', None)
         if not user_id:
@@ -2538,20 +2555,22 @@ class TelegramCampaignGateway:
             )
 
         audit(f'{prefix}: verificando se o lead já participa do grupo.')
+        reserve_identity.preparation_stage = 'consulta prévia de participação'
         # A participant lookup may reject a reference before the invitation.
         # That is not proof the invitation itself will fail. Only a confirmed
         # existing membership should prevent sending it.
         try:
-            if await is_member():
+            if await asyncio.wait_for(is_member(), timeout=30):
                 return None
         except ParticipantIdInvalidError:
             audit(f'{prefix}: referência rejeitada na consulta prévia; resolvendo novamente antes de convidar.')
+            reserve_identity.preparation_stage = 'atualização da identidade do contato'
             user = await self.resolve_lead(client, name, payload, refresh=True)
             getattr(reserve_identity, 'record_reference', lambda user: None)(user)
             if user.user_id != user_id:
                 raise LeadReferenceInvalidError('A identidade mudou durante a atualização. Nenhum convite foi enviado.')
             try:
-                if await is_member():
+                if await asyncio.wait_for(is_member(), timeout=30):
                     return None
             except ParticipantIdInvalidError as error:
                 raise LeadReferenceInvalidError('O Telegram rejeitou a referência mesmo após atualização nesta sessão. Nenhum convite foi enviado.') from error
@@ -2562,6 +2581,7 @@ class TelegramCampaignGateway:
         except Exception as error:
             if type(error).__name__ == 'UserIdInvalidError':
                 reserve_identity.request_started = False
+                reserve_identity.preparation_stage = 'atualização da referência rejeitada pelo Telegram'
                 audit(f'{prefix}: convite rejeitado por referência inválida; atualizando a identidade uma única vez.')
                 user = await self.resolve_lead(client, name, payload, refresh=True)
                 getattr(reserve_identity, 'record_reference', lambda user: None)(user)
@@ -2957,9 +2977,22 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
             retry_at[name] = time.time() + 60
             store.event(cid, f"Sessão {name}: 3 falhas consecutivas; retirada da rodada por 60s. As demais sessões continuam simultaneamente. Depois do prazo, esta sessão será testada novamente.")
 
+    active_until = 0.0
+    active_result = False
+
     def active():
         # Full reservations are temporary while other requests are in flight.
-        # Keep workers alive to reuse slots freed by failed attempts.
+        # The claim transaction still checks the live status and quota before
+        # reserving. Share this read across accounts checking progress.
+        nonlocal active_until, active_result
+        now = time.monotonic()
+        if now < active_until:
+            return active_result
+        active_result = read_active()
+        active_until = now + 0.25
+        return active_result
+
+    def read_active():
         with store.db() as conn:
             current = conn.execute('SELECT g.status,g.daily_limit,c.status AS campaign_status FROM groups g JOIN campaigns c ON c.id=g.campaign_id WHERE g.id=? AND g.current=1', (gid,)).fetchone()
             if not current or current['status'] != 'ready' or current['campaign_status'] != 'running':
@@ -3008,10 +3041,10 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     continue
                 store.group_wait_event(cid, group['slot'], reason)
                 return
+            owned_deliveries[delivery['id']] = name
             if store.get(cid)['status'] != 'running':
                 store.finish(delivery['id'], 'retry', 'Pausa solicitada antes do envio do convite.')
                 return
-            owned_deliveries[delivery['id']] = name
             attempts += 1
             prefix = f"Grupo {group['slot']}: sessão {name} · lead #{delivery['lead_id']}"
             store.event(cid, f'{prefix}: iniciando adição simultânea.')
@@ -3019,11 +3052,18 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
             if isinstance(getattr(gateway, '_gateway', gateway), TelegramCampaignGateway):
                 reservation.tracks_request_start = True
                 reservation.request_started = False
+                reservation.preparation_stage = 'espera pela conexão da sessão'
             try:
                 added = await asyncio.wait_for(gateway.invite(group, name, delivery['payload'], reservation), timeout=120)
             except Exception as error:
-                if transient_request(error) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
-                    error = SourceLookupPendingError('Consulta interrompida antes do envio do convite. Contato adiado; seguindo para outros contatos.', 30)
+                if (transient_request(error) or sqlite_lock_error(error)) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
+                    stage = getattr(reservation, 'preparation_stage', 'preparação do convite')
+                    detail = ' '.join(str(error).split())[:160] or 'tempo limite excedido'
+                    store.defer_reference(delivery['id'], f'{stage}: {type(error).__name__}: {detail}', 30)
+                    owned_deliveries.pop(delivery['id'], None)
+                    retry_at[name] = time.time() + 30
+                    store.event_recent(cid, f"Grupo {group['slot']}: sessão {name} em espera por 30s antes de nova consulta ({stage}; {type(error).__name__}: {detail}). Nenhum convite foi enviado.", seconds=60)
+                    continue
                 if frozen_account(error):
                     mark_session_frozen(data_dir, name)
                     store.finish(delivery['id'], 'unknown' if isinstance(error, InviteConfirmationError) else 'retry', 'Conta congelada pelo Telegram; sessão suspensa para revisão.')
@@ -3032,13 +3072,17 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 if isinstance(error, (SourceLookupPendingError, SourceReferenceInvalidError)):
                     delay = getattr(error, 'retry_after', 300)
                     if isinstance(error, SourceLookupPendingError):
+                        if type(error.__cause__).__name__ == 'FloodWaitError':
+                            place_session_on_wait(data_dir, name, error.__cause__)
                         store.defer_reference(delivery['id'], error, max(30, delay) if delay else 0)
                     else:
                         store.finish(delivery['id'], 'retry', str(error))
+                    owned_deliveries.pop(delivery['id'], None)
                     store.event_recent(cid, f'{prefix}: {error} Contato adiado; esta conta seguirá para outros contatos. Retomada automática após o prazo.', seconds=60)
                     continue
                 if isinstance(error, LeadReferenceInvalidError) or type(error).__name__ == 'UserIdInvalidError':
                     store.reference_failed(delivery['id'], name, settings['sessions'], error)
+                    owned_deliveries.pop(delivery['id'], None)
                     record_failure(name)
                     continue
                 if type(error).__name__ in {'ChatAdminRequiredError', 'ChatWriteForbiddenError', 'ChannelPrivateError', 'UserBannedInChannelError'}:
@@ -3084,8 +3128,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     record_failure(name)
                 else:
                     failures[name] = 0
-            finally:
-                owned_deliveries.pop(delivery['id'], None)
+            owned_deliveries.pop(delivery['id'], None)
             if not active():
                 return
             delay = random.randint(settings.get('delay_min', 60), settings.get('delay_max', 60))
@@ -3170,7 +3213,7 @@ async def campaign_loop(store, cid, gateway):
             worked = False
             had_work = False
             groups = store.groups(cid)
-            reconciling_only = store.current_base_exhausted(cid, names, ignore_unknown=True) and any(group['unconfirmed'] for group in groups)
+            reconciling_only = any(group['unconfirmed'] for group in groups) and store.current_base_exhausted(cid, names, ignore_unknown=True)
             if reconciling_only:
                 pending_total = sum(group['unconfirmed'] for group in groups)
                 store.event_recent(cid, f'Verificando resultados anteriores: esta lista não tem contatos novos disponíveis; {pending_total} participações ainda precisam de confirmação no Telegram. A tarefa não reenviará contatos incertos. Importe novos contatos para iniciar novas adições.', seconds=60)
@@ -3525,6 +3568,7 @@ async def campaign_loop(store, cid, gateway):
     except Exception as error:
         # A campaign must only stop on an explicit user pause. The worker
         # below recreates the gateway and resumes this loop after this log.
+        logging.getLogger(__name__).exception('Falha no executor da tarefa %s', cid)
         store.event(cid, f'Erro inesperado no executor: {error}. A tarefa permanece ativa.')
     finally:
         await gateway.close()

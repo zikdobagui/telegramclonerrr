@@ -13,11 +13,52 @@ from types import SimpleNamespace
 
 from flask import Flask
 from group_campaigns import (CampaignStore, TelegramCampaignGateway, admin_repair_error,
-                             campaign_loop, creator_session_available,
+                             campaign_loop, creator_session_available, day_key,
                              has_full_group_admin_rights, register_campaign_routes)
 
 
 class InviteResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_username_timeout_can_use_account_reference_for_same_id(self):
+        from telethon.tl.types import InputUser, PeerUser
+        gateway = TelegramCampaignGateway({}, {}, ())
+        client = AsyncMock()
+
+        async def input_entity(reference):
+            if isinstance(reference, PeerUser):
+                return InputUser(reference.user_id, 987)
+            raise TimeoutError()
+
+        client.get_input_entity.side_effect = input_entity
+        user = await gateway.resolve_lead(client, 'conta', {'id': 123, 'username': 'contato'})
+        self.assertEqual((user.user_id, user.access_hash), (123, 987))
+
+    async def test_destination_timeout_defers_only_one_contact_before_account_wait(self):
+        from group_campaigns import parallel_group_additions
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Teste', 'count': 1}, ['conta'],
+                               lead_upload=('leads.txt', b'@contato_um\n@contato_dois'))
+            group = store.groups(cid)[0]
+            store.group_update(group['id'], status='ready')
+            store.state(cid, 'running')
+            gateway = TelegramCampaignGateway({}, {'conta': {}}, ())
+            gateway.peer = AsyncMock(side_effect=TimeoutError('destino atrasou'))
+            settings = store.get(cid)['settings']
+            batch = asyncio.create_task(parallel_group_additions(store, cid, group, gateway, ['conta'], settings))
+            try:
+                async with asyncio.timeout(5):
+                    while not getattr(gateway, 'session_retry_at', {}).get('conta'):
+                        await asyncio.sleep(0.01)
+                self.assertEqual(gateway.peer.await_count, 1)
+            finally:
+                store.state(cid, 'paused')
+                await asyncio.wait_for(batch, timeout=3)
+            with store.db() as conn:
+                rows = conn.execute('SELECT status,error FROM deliveries WHERE campaign_id=?', (cid,)).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['status'], 'retry')
+                self.assertIn('destino atrasou', rows[0]['error'])
+
     def _use_source_members(self, gateway, client):
         async def page(client, peer, offset):
             if offset:
@@ -853,6 +894,29 @@ class CampaignStoreTests(unittest.TestCase):
 
     def leads(self, count=10):
         return self.store.import_leads('leads.json', json.dumps({'members': [{'id': 100 + n, 'username': f'lead_{n}', 'access_hash': 9000000000000000000 + n} for n in range(count)]}).encode(), cid=next(iter(self.store.snapshot()['campaigns']), {}).get('id'))
+
+    def test_legacy_quota_read_does_not_upgrade_concurrent_wal_snapshot(self):
+        cid, groups = self.task()
+        self.leads(2)
+        group = groups[0]
+        today = day_key()
+        with self.store.db() as conn:
+            lead_id = conn.execute('SELECT min(id) FROM leads').fetchone()[0]
+            conn.execute("""INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status)
+                            VALUES(?,?,?,?,0,?,'added')""", (cid, group['id'], group['slot'], lead_id, today))
+
+        with self.store.db() as reader:
+            reader.execute('BEGIN')
+            self.assertEqual(self.store._delivery_counts(reader, cid), {'added': 1})
+            with self.store.db() as writer:
+                writer.execute('UPDATE campaigns SET name=? WHERE id=?', ('Atualizado', cid))
+            self.assertEqual(self.store.quota_cycle(reader, cid, group['slot']), (today, None))
+
+        self.assertEqual(self.store.groups(cid)[0]['today_added'], 1)
+        self.assertIsNone(self.store.claim(cid, group['id']))
+        with self.store.db() as conn:
+            token = conn.execute('SELECT token FROM quota_cycles WHERE campaign_id=?', (cid,)).fetchone()[0]
+            self.assertEqual(conn.execute('SELECT day FROM deliveries WHERE lead_id=?', (lead_id,)).fetchone()[0], token)
 
     def test_import_extraction_index_loads_all_groups_and_counts_duplicates(self):
         cid, _ = self.task()
