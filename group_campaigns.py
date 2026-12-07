@@ -471,10 +471,82 @@ DELIVERY_CONTACT_SELECTED = """
 """
 
 
+_CAMPAIGN_WRITE_LOCKS = {}
+_CAMPAIGN_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def campaign_write_lock(path):
+    key = os.path.normcase(os.path.abspath(path))
+    with _CAMPAIGN_WRITE_LOCKS_GUARD:
+        return _CAMPAIGN_WRITE_LOCKS.setdefault(key, threading.RLock())
+
+
+class CampaignSQLiteConnection(sqlite3.Connection):
+    """Serialize write transactions for one campaign DB within this process."""
+
+    def __init__(self, *args, campaign_lock=None, lock_timeout=30, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._campaign_lock = campaign_lock
+        self._campaign_lock_timeout = lock_timeout
+        self._campaign_lock_held = False
+
+    def _acquire_for_write(self, sql):
+        if self._campaign_lock_held or self._campaign_lock is None:
+            return
+        statement = re.sub(r'^(?:\s|--[^\n]*\n|/\*.*?\*/)*', '', str(sql), flags=re.S).upper()
+        match = re.match(r'([A-Z]+)', statement)
+        command = match.group(1) if match else ''
+        writes = command in {'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREATE', 'DROP', 'ALTER', 'REINDEX', 'VACUUM'}
+        writes = writes or bool(re.match(r'BEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b', statement))
+        # foreign_keys is connection-local; journal_mode changes the shared DB.
+        writes = writes or bool(re.match(r'PRAGMA\s+journal_mode\s*=', statement))
+        if not writes:
+            return
+        if self._campaign_lock_timeout is None:
+            acquired = self._campaign_lock.acquire()
+        elif self._campaign_lock_timeout <= 0:
+            acquired = self._campaign_lock.acquire(blocking=False)
+        else:
+            acquired = self._campaign_lock.acquire(timeout=self._campaign_lock_timeout)
+        if not acquired:
+            raise sqlite3.OperationalError('database is locked')
+        self._campaign_lock_held = True
+
+    def execute(self, sql, parameters=(), /):
+        self._acquire_for_write(sql)
+        return super().execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters, /):
+        self._acquire_for_write(sql)
+        return super().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script, /):
+        self._acquire_for_write('CREATE ')
+        return super().executescript(sql_script)
+
+    def _release_campaign_lock(self):
+        if self._campaign_lock_held:
+            self._campaign_lock_held = False
+            self._campaign_lock.release()
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self._release_campaign_lock()
+
+    def close(self):
+        try:
+            return super().close()
+        finally:
+            self._release_campaign_lock()
+
+
 class CampaignStore:
     def __init__(self, directory):
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, 'group_campaigns.db')
+        self._write_lock = campaign_write_lock(self.path)
         with self.db() as conn:
             if conn.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
                 conn.execute('PRAGMA journal_mode=WAL')
@@ -607,8 +679,11 @@ class CampaignStore:
         return reserve
 
     @contextmanager
-    def db(self):
-        conn = sqlite3.connect(self.path, timeout=30)
+    def db(self, timeout=30):
+        conn = sqlite3.connect(
+            self.path, timeout=timeout,
+            factory=lambda *args, **kwargs: CampaignSQLiteConnection(
+                *args, campaign_lock=self._write_lock, lock_timeout=timeout, **kwargs))
         try:
             conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA foreign_keys=ON')
@@ -618,9 +693,15 @@ class CampaignStore:
             conn.close()
 
     def event(self, cid, message):
-        with self.db() as conn:
-            conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
-            conn.execute('DELETE FROM events WHERE campaign_id=? AND id NOT IN (SELECT id FROM events WHERE campaign_id=? ORDER BY id DESC LIMIT 1000)', (cid, cid))
+        try:
+            with self.db(timeout=.75) as conn:
+                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
+                conn.execute('DELETE FROM events WHERE campaign_id=? AND id NOT IN (SELECT id FROM events WHERE campaign_id=? ORDER BY id DESC LIMIT 1000)', (cid, cid))
+            return True
+        except sqlite3.OperationalError as error:
+            if not sqlite_lock_error(error):
+                raise
+            return False
 
     def clear_events(self, cid):
         self.get(cid)
@@ -634,33 +715,51 @@ class CampaignStore:
 
     def event_once(self, cid, message):
         """Avoid filling the history with the same cooldown notice every loop."""
-        with self.db() as conn:
-            previous = conn.execute('SELECT message FROM events WHERE campaign_id=? ORDER BY id DESC LIMIT 1', (cid,)).fetchone()
-            if not previous or previous['message'] != message[:1000]:
-                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
+        try:
+            with self.db(timeout=.75) as conn:
+                previous = conn.execute('SELECT message FROM events WHERE campaign_id=? ORDER BY id DESC LIMIT 1', (cid,)).fetchone()
+                if not previous or previous['message'] != message[:1000]:
+                    conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
+            return True
+        except sqlite3.OperationalError as error:
+            if not sqlite_lock_error(error):
+                raise
+            return False
 
     def event_recent(self, cid, message, seconds=300):
         """Record a waiting state at most once in a short interval."""
-        with self.db() as conn:
-            exists = conn.execute(
-                'SELECT 1 FROM events WHERE campaign_id=? AND message=? AND created>=? LIMIT 1',
-                (cid, message[:1000], time.time() - seconds)
-            ).fetchone()
-            if not exists:
-                conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
+        try:
+            with self.db(timeout=.75) as conn:
+                exists = conn.execute(
+                    'SELECT 1 FROM events WHERE campaign_id=? AND message=? AND created>=? LIMIT 1',
+                    (cid, message[:1000], time.time() - seconds)
+                ).fetchone()
+                if not exists:
+                    conn.execute('INSERT INTO events(campaign_id,message,created) VALUES(?,?,?)', (cid, message[:1000], time.time()))
+            return True
+        except sqlite3.OperationalError as error:
+            if not sqlite_lock_error(error):
+                raise
+            return False
 
     def group_wait_event(self, cid, slot, reason):
         """Record a group's wait diagnosis when the reason changes."""
         prefix = f'Grupo {slot}: aguardando porque '
         message = (prefix + reason + '.')[:1000]
-        with self.db() as conn:
-            conn.execute('''
-                INSERT INTO events(campaign_id,message,created)
-                SELECT ?,?,? WHERE ? IS NOT (
-                    SELECT message FROM events WHERE campaign_id=? AND message GLOB ?
-                    ORDER BY id DESC LIMIT 1
-                )
-            ''', (cid, message, time.time(), message, cid, prefix + '*'))
+        try:
+            with self.db(timeout=.75) as conn:
+                conn.execute('''
+                    INSERT INTO events(campaign_id,message,created)
+                    SELECT ?,?,? WHERE ? IS NOT (
+                        SELECT message FROM events WHERE campaign_id=? AND message GLOB ?
+                        ORDER BY id DESC LIMIT 1
+                    )
+                ''', (cid, message, time.time(), message, cid, prefix + '*'))
+            return True
+        except sqlite3.OperationalError as error:
+            if not sqlite_lock_error(error):
+                raise
+            return False
 
     def get(self, cid):
         with self.db() as conn:

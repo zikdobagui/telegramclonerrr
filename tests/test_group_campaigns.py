@@ -802,6 +802,7 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(session_wait_until(directory, 'offline'))
             self.assertEqual(type(healthy.await_args.args[0]).__name__, 'GetParticipantRequest')
 
+
     async def test_identity_timeout_is_temporary_not_an_invalid_lead(self):
         from group_campaigns import SourceLookupPendingError
         gateway = TelegramCampaignGateway({}, {}, ())
@@ -3399,6 +3400,47 @@ class CampaignApiTests(unittest.TestCase):
                 self.assertTrue(self.client.post(f'/api/group-campaigns/{cid}/pause').json['success'])
                 self.assertTrue(stopped.wait(5))
                 self.assertTrue(self.worker_idle.wait(5))
+
+
+class CampaignStoreConcurrencyTests(unittest.TestCase):
+    def test_diagnostic_event_drops_busy_write_instead_of_blocking_executor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Write contention'}, ['one'])
+            lock_held = threading.Event()
+            release_lock = threading.Event()
+
+            def hold_writer_lock():
+                store._write_lock.acquire()
+                lock_held.set()
+                release_lock.wait(3)
+                store._write_lock.release()
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                holder = pool.submit(hold_writer_lock)
+                self.assertTrue(lock_held.wait(2))
+                started = time.monotonic()
+                self.assertFalse(store.event_recent(cid, 'diagnostic only', seconds=30))
+                self.assertLess(time.monotonic() - started, 1.5)
+                # Read-only task state stays available while a writer is queued.
+                self.assertEqual(store.get(cid)['status'], 'paused')
+                release_lock.set()
+                holder.result(timeout=2)
+
+    def test_parallel_event_writes_share_one_campaign_database_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Parallel events'}, ['one'])
+
+            def write_batch(index):
+                for offset in range(20):
+                    store.event(cid, f'{index}:{offset}')
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(write_batch, range(12)))
+            with store.db() as conn:
+                count = conn.execute('SELECT count(*) FROM events WHERE campaign_id=?', (cid,)).fetchone()[0]
+            self.assertEqual(count, 240)
 
 
 if __name__ == '__main__':
