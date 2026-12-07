@@ -313,7 +313,7 @@
         const context = event.context || {};
         let title = raw, note = '', outcome = '', tone = eventTone(raw);
         if (/^Grupo \d+: aguardando porque /i.test(raw)) {
-            title = /não há contatos disponíveis/i.test(raw) ? 'Sem contatos liberados para esta conta' : 'Grupo aguardando a próxima etapa';
+            title = /fila compartilhada|não há contatos disponíveis/i.test(raw) ? 'Fila compartilhada em espera' : 'Grupo aguardando a próxima etapa';
             note = 'Este é um resumo da fila do grupo. Resultados pendentes precisam de verificação antes de uma nova tentativa.';
             tone = 'waiting';
         } else if (/autorização indisponível durante a confirmação/i.test(raw)) {

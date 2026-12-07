@@ -523,6 +523,10 @@ class CampaignStore:
                 CREATE TABLE IF NOT EXISTS delivery_reference_waits (
                     delivery_id INTEGER PRIMARY KEY REFERENCES deliveries(id) ON DELETE CASCADE,
                     retry_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS delivery_session_waits (
+                    delivery_id INTEGER NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+                    session_name TEXT NOT NULL, retry_at REAL NOT NULL,
+                    PRIMARY KEY(delivery_id,session_name));
                 CREATE INDEX IF NOT EXISTS campaign_reference_session
                     ON campaign_lead_references(campaign_id,session_name,lead_id);
                 CREATE TABLE IF NOT EXISTS campaign_leads (
@@ -1323,13 +1327,20 @@ class CampaignStore:
                   AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
                 ORDER BY l.id LIMIT 1
             """).fetchone()
+            now = time.time()
             retry = conn.execute("""
-                SELECT d.id,d.lead_id,l.payload FROM deliveries d JOIN leads l ON l.id=d.lead_id
+                SELECT d.id,d.lead_id,l.payload,EXISTS (
+                    SELECT 1 FROM delivery_session_waits recent
+                    WHERE recent.delivery_id=d.id AND recent.retry_at>?
+                ) AS recently_deferred
+                FROM deliveries d JOIN leads l ON l.id=d.lead_id
                 JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
                 LEFT JOIN claim_excluded excluded ON excluded.id=COALESCE(l.canonical_id,l.id)
                 WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND excluded.id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
                 AND NOT EXISTS (SELECT 1 FROM delivery_reference_waits wait WHERE wait.delivery_id=d.id AND wait.retry_at>?)
+                AND NOT EXISTS (SELECT 1 FROM delivery_session_waits wait
+                                WHERE wait.delivery_id=d.id AND wait.session_name=? AND wait.retry_at>?)
                 AND (?=0 OR EXISTS (SELECT 1 FROM claim_ready ready WHERE ready.id=COALESCE(l.canonical_id,l.id)))
                 AND (d.status='retry' OR EXISTS (
                     SELECT 1 FROM delivery_reference_failures attempted
@@ -1338,8 +1349,16 @@ class CampaignStore:
                 AND (SELECT count(*) FROM delivery_reference_failures f WHERE f.delivery_id=d.id) < ?
                 AND NOT EXISTS (SELECT 1 FROM delivery_reference_failures f
                                 WHERE f.delivery_id=d.id AND f.session_name=?)
-                ORDER BY d.id LIMIT 1""", (cid, scope, time.time(), int(fresh_ready is not None), session_limit, session_name or '')).fetchone()
-            if retry:
+                ORDER BY recently_deferred,d.id LIMIT 1""", (now, cid, scope, now, session_name, now,
+                                           int(fresh_ready is not None), session_limit, session_name or '')).fetchone()
+            lead = None
+            if not retry or retry['recently_deferred']:
+                lead = fresh_ready or conn.execute("""SELECT l.* FROM claim_selected selected JOIN leads l ON l.id=selected.id
+                  LEFT JOIN claim_used used ON used.id=l.id LEFT JOIN claim_excluded excluded ON excluded.id=l.id
+                  WHERE l.canonical_id IS NULL AND used.id IS NULL AND excluded.id IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
+                  ORDER BY l.id LIMIT 1""").fetchone()
+            if retry and lead is None:
                 conn.execute("UPDATE deliveries SET status='sending',error='',day=?,session_name=?,resolved_hash=NULL,group_id=?,slot=? WHERE id=?", (day, session_name, gid, group['slot'], retry['id']))
                 payload = json.loads(retry['payload'])
                 reference = conn.execute('SELECT session_name,access_hash FROM campaign_lead_references WHERE campaign_id=? AND lead_id=? AND (? IS NOT NULL AND session_name=?) ORDER BY updated DESC LIMIT 1',
@@ -1348,11 +1367,6 @@ class CampaignStore:
                     payload['access_hash'] = reference['access_hash']
                     payload['_reference_session'] = reference['session_name']
                 return result({'id': retry['id'], 'lead_id': retry['lead_id'], 'payload': payload})
-            lead = fresh_ready or conn.execute("""SELECT l.* FROM claim_selected selected JOIN leads l ON l.id=selected.id
-              LEFT JOIN claim_used used ON used.id=l.id LEFT JOIN claim_excluded excluded ON excluded.id=l.id
-              WHERE l.canonical_id IS NULL AND used.id IS NULL AND excluded.id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM claim_blocked_sources blocked WHERE blocked.source=json_extract(l.payload,'$.source_group_link'))
-              ORDER BY l.id LIMIT 1""", ()).fetchone()
             if not lead:
                 imported = conn.execute('SELECT count(*) FROM claim_selected').fetchone()[0]
                 excluded = conn.execute(
@@ -1399,19 +1413,22 @@ class CampaignStore:
                     if history[key]) or 'nenhum histórico registrado'
                 noun = 'contato único' if imported == 1 else 'contatos únicos'
                 removed = f'; {excluded} retirados da base ativa' if excluded else ''
-                availability = 'não há contatos disponíveis para nova tentativa'
-                if history['retry']:
-                    availability += ' nesta sessão'
                 history_scope = 'deste grupo' if scope else 'desta tarefa'
                 confirmation = '. Resultados sem confirmação não são reenviados automaticamente' if history['unknown'] else ''
                 reason = 'nenhum contato foi importado para esta tarefa' if not imported else (
-                    f'{availability}; base da tarefa: {imported} {noun}{removed}; '
+                    f'a fila compartilhada aguarda contatos aptos à próxima tentativa; base da tarefa: {imported} {noun}{removed}; '
                     f'histórico {history_scope}: {summary}{confirmation}')
                 waiting = conn.execute('''SELECT count(*) AS total, min(wait.retry_at) AS next_retry
-                                          FROM delivery_reference_waits wait JOIN deliveries d ON d.id=wait.delivery_id
+                                          FROM (
+                                              SELECT delivery_id, max(retry_at) AS retry_at FROM (
+                                                  SELECT delivery_id,retry_at FROM delivery_reference_waits
+                                                  UNION ALL
+                                                  SELECT delivery_id,retry_at FROM delivery_session_waits WHERE session_name=?
+                                              ) GROUP BY delivery_id
+                                          ) wait JOIN deliveries d ON d.id=wait.delivery_id
                                           JOIN leads l ON l.id=d.lead_id JOIN claim_selected selected ON selected.id=COALESCE(l.canonical_id,l.id)
                                           WHERE d.campaign_id=? AND d.scope=? AND d.status IN ('retry','unresolved') AND wait.retry_at>?''',
-                                       (cid, scope, time.time())).fetchone()
+                                       (session_name, cid, scope, time.time())).fetchone()
                 if waiting['total']:
                     until = datetime.fromtimestamp(waiting['next_retry'], BRASILIA_TIMEZONE).strftime('%d/%m/%Y %H:%M:%S')
                     reason += f'. {waiting["total"]} contato(s) aguardando atualização dos dados; próxima retomada a partir de {until} BRT'
@@ -1477,6 +1494,8 @@ class CampaignStore:
                 delivery_slots = ','.join('?' * len(recoverable))
                 conn.execute(f"DELETE FROM delivery_reference_failures WHERE delivery_id IN ({delivery_slots}) AND session_name=?", (*recoverable, session_name))
                 conn.execute(f"DELETE FROM delivery_reference_waits WHERE delivery_id IN ({delivery_slots})", recoverable)
+                conn.execute(f"DELETE FROM delivery_session_waits WHERE delivery_id IN ({delivery_slots}) AND session_name=?",
+                             (*recoverable, session_name))
                 conn.execute(f"UPDATE deliveries SET status='retry',error='Hash atualizado pela sessão de origem.' WHERE id IN ({delivery_slots})", recoverable)
             conn.execute(f"DELETE FROM campaign_lead_exclusions WHERE campaign_id=? AND lead_id IN ({placeholders}) AND reason='LeadReferenceExhausted'", params)
         return len(references_to_store)
@@ -1564,11 +1583,15 @@ class CampaignStore:
                                (cid, lead[0], session_name)).fetchone()
             return row['access_hash'] if row else None
 
-    def defer_reference(self, did, message, seconds=30):
+    def defer_reference(self, did, message, seconds=30, session_name=None):
         with self.db() as conn:
             conn.execute("UPDATE deliveries SET status='retry',error=? WHERE id=?", (str(message)[:1000], did))
-            conn.execute('INSERT OR REPLACE INTO delivery_reference_waits VALUES(?,?)',
-                         (did, time.time() + max(0, seconds)))
+            retry_at = time.time() + max(0, seconds)
+            if session_name is None:
+                conn.execute('INSERT OR REPLACE INTO delivery_reference_waits VALUES(?,?)', (did, retry_at))
+            else:
+                conn.execute('INSERT OR REPLACE INTO delivery_session_waits VALUES(?,?,?)',
+                             (did, session_name, retry_at))
 
     def reference_attempts(self, did):
         with self.db() as conn:
@@ -3118,7 +3141,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                 if (transient_request(error) or sqlite_lock_error(error)) and getattr(reservation, 'tracks_request_start', False) and not reservation.request_started:
                     stage = getattr(reservation, 'preparation_stage', 'preparação do convite')
                     detail = ' '.join(str(error).split())[:160] or 'tempo limite excedido'
-                    store.defer_reference(delivery['id'], f'{stage}: {type(error).__name__}: {detail}', 30)
+                    store.defer_reference(delivery['id'], f'{stage}: {type(error).__name__}: {detail}', 30, session_name=name)
                     owned_deliveries.pop(delivery['id'], None)
                     retry_at[name] = time.time() + 30
                     store.event_recent(cid, f"Grupo {group['slot']}: sessão {name} em espera por 30s antes de nova consulta ({stage}; {type(error).__name__}: {detail}). Nenhum convite foi enviado.", seconds=60)
@@ -3133,7 +3156,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     if isinstance(error, SourceLookupPendingError):
                         if type(error.__cause__).__name__ == 'FloodWaitError':
                             place_session_on_wait(data_dir, name, error.__cause__)
-                        store.defer_reference(delivery['id'], error, max(30, delay) if delay else 0)
+                        store.defer_reference(delivery['id'], error, max(30, delay) if delay else 0, session_name=name)
                     else:
                         store.finish(delivery['id'], 'retry', str(error))
                     owned_deliveries.pop(delivery['id'], None)
@@ -3466,7 +3489,7 @@ async def campaign_loop(store, cid, gateway):
                         if not delivery:
                             store.group_wait_event(cid, group['slot'], waiting_reason)
                             continue
-                        store.event(cid, f"Grupo {group['slot']}: lead #{delivery['lead_id']} reservado; iniciando tentativa.")
+                        store.event(cid, f"Grupo {group['slot']}: iniciando tentativa para o lead #{delivery['lead_id']} da fila compartilhada.")
                         try:
                             added = None
                             restriction_errors = []
@@ -3481,8 +3504,6 @@ async def campaign_loop(store, cid, gateway):
                             previous_reference_failures = store.reference_attempts(delivery['id'])
                             for offset in range(len(available_names)):
                                 candidate = available_names[(starting_turn + offset) % len(available_names)]
-                                if delivery['payload'].get('_reference_session') and candidate != delivery['payload']['_reference_session']:
-                                    continue
                                 if candidate in previous_reference_failures:
                                     continue
                                 # Lightweight test/custom gateways may not

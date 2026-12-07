@@ -2052,6 +2052,23 @@ class CampaignStoreTests(unittest.TestCase):
             resumed = restarted.claim(cid, groups[0]['id'], session_name='one.session')
         self.assertEqual(resumed['id'], first['id'])
 
+    def test_wait_on_one_session_does_not_reserve_contact_against_another(self):
+        cid, groups = self.task()
+        self.leads(1)
+        gid = groups[0]['id']
+        first = self.store.claim(cid, gid, session_name='one.session')
+        self.assertIsNone(self.store.claim(cid, gid, session_name='two.session'))
+        self.store.defer_reference(first['id'], 'Consulta temporariamente indisponível', 60,
+                                   session_name='one.session')
+
+        self.assertIsNone(self.store.claim(cid, gid, session_name='one.session'))
+        second = self.store.claim(cid, gid, session_name='two.session')
+        self.assertEqual(second['id'], first['id'])
+        self.assertEqual(second['lead_id'], first['lead_id'])
+        self.store.finish(second['id'], 'unknown')
+        self.assertIsNone(self.store.claim(cid, gid, session_name='one.session'))
+        self.assertIsNone(self.store.claim(cid, gid, session_name='two.session'))
+
     def test_sequential_pending_lookup_advances_to_another_contact(self):
         from group_campaigns import SourceLookupPendingError
         cid, groups = self.task()

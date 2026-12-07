@@ -49,7 +49,7 @@ assert.match(context.render([{id:14,created:1796300000,message:'Grupo 1: sessão
 assert.match(context.render([{id:15,created:1796300000,message:'Grupo 1: lead #123: verificação pendente: O username atual não corresponde ao ID importado. Atualize a extração deste contato; nenhum convite foi reenviado.'}]), /Verificação precisa de dados atualizados/);
 
 const queueEvent = [{id:16,created:1796300000,message:'Grupo 1: aguardando porque não há contatos disponíveis para nova tentativa nesta sessão; base da tarefa: 434 contatos únicos, histórico desta tarefa: 11 confirmados, 397 aguardando confirmação, 1 para nova tentativa, 25 recusados. Resultados sem confirmação não são reenviados automaticamente.'}];
-assert.match(context.render(queueEvent), /Sem contatos liberados para esta conta/);
+assert.match(context.render(queueEvent), /Fila compartilhada em espera/);
 assert.ok(!context.render(queueEvent).includes('Resultado ainda não confirmado'));
 assert.ok(!context.render(queueEvent).includes('1 resultado(s) ainda sem confirmação'));
 assert.match(context.render([{id:17,created:1796300000,message:'Sessão one: autorização indisponível durante a confirmação (AuthKeyUnregisteredError); reconecte esta conta.'}]), /Uma conta precisa ser reconectada/);
