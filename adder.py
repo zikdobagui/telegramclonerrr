@@ -282,6 +282,23 @@ class MemberAdder:
             if socketio:
                 emit_log(f'✅ Sessão autorizada', 'success', socketio)
             
+            # VERIFICA SE A CONTA ESTÁ RESTRITA
+            try:
+                me = await asyncio.wait_for(client.get_me(), timeout=5)
+                if me.restricted:
+                    print(f'\n❌ CONTA RESTRITA PELO TELEGRAM!')
+                    print(f'💡 Esta conta foi marcada como spam ou violando termos')
+                    print(f'💡 Não será possível adicionar membros')
+                    if socketio:
+                        emit_log(f'❌ Conta restrita pelo Telegram', 'error', socketio)
+                        emit_log(f'💡 Use outra conta para adicionar membros', 'warning', socketio)
+                    return 0
+                print(f'✅ Conta não está restrita')
+            except asyncio.TimeoutError:
+                print(f'⏱️ Timeout ao verificar restrições da conta')
+            except Exception as restrict_error:
+                print(f'⚠️ Não foi possível verificar restrições: {str(restrict_error)[:50]}')
+            
             print(f'\n👤 Usando: {session_info["first_name"]} (@{session_info["username"]})')
             
             # Carrega membros pendentes
@@ -634,6 +651,30 @@ class MemberAdder:
                                 emit_log(f'❌ Grupo deve ser um SUPERGRUPO, não chat comum', 'error', socketio)
                             member['added'] = True
                             break  # Para tudo, não adianta tentar mais
+                        
+                        # Erros de identidade/conta restrita
+                        elif "USER_ID_INVALID" in error_msg or "identidade excede" in error_msg.lower():
+                            print(f'⚠️  ID inválido ou conta restrita: {member_name}')
+                            if socketio:
+                                emit_log(f'⚠️ ID inválido: {member_name}', 'warning', socketio)
+                            member['added'] = True
+                            continue
+                        
+                        elif "PEER_ID_INVALID" in error_msg:
+                            print(f'⚠️  Peer ID inválido: {member_name}')
+                            member['added'] = True
+                            continue
+                        
+                        # Conta não pode adicionar (spam/restrita)
+                        elif "USER_RESTRICTED" in error_msg or "ACCOUNT_RESTRICTED" in error_msg:
+                            print(f'\n❌ Esta conta está RESTRITA pelo Telegram!')
+                            print(f'💡 Motivo: Detectada como spam ou violando termos')
+                            print(f'💡 Solução: Use outra conta ou aguarde liberação')
+                            if socketio:
+                                emit_log(f'❌ Conta restrita pelo Telegram - pulando sessão', 'error', socketio)
+                                emit_log(f'💡 Use outra conta ou aguarde liberação', 'warning', socketio)
+                            break  # Para esta sessão, pula para próxima
+                        
                         # Outros erros específicos que não devem parar o loop
                         elif "USER_PRIVACY_RESTRICTED" in error_msg:
                             print(f'⚠️  Privacidade restrita, pulando...')
@@ -657,6 +698,14 @@ class MemberAdder:
                             if socketio:
                                 emit_log(f'❌ Sem permissão para adicionar membros', 'error', socketio)
                             break  # Para tudo
+                        elif "INPUT_USER_DEACTIVATED" in error_msg:
+                            print(f'⚠️  Conta desativada: {member_name}')
+                            member['added'] = True
+                            continue
+                        elif "USER_BOT" in error_msg:
+                            print(f'⚠️  É um bot, pulando: {member_name}')
+                            member['added'] = True
+                            continue
                         else:
                             # Outros erros, re-lança para o except externo
                             raise
