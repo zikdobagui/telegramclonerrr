@@ -1,0 +1,705 @@
+<!-- 
+  EXEMPLOS DE HTML MELHORADO PARA TAREFAS E CONFIGURAÇÕES
+  Adicione estes blocos nas seções correspondentes do index.html
+-->
+
+<!-- ========== SEÇÃO DE TAREFAS MELHORADA ========== -->
+
+<div class="tasks-container">
+    <!-- Header da Página -->
+    <div class="tasks-header">
+        <div class="tasks-header-content">
+            <h2>
+                <i class="fas fa-tasks"></i>
+                Gerenciador de Tarefas
+            </h2>
+            <p>Acompanhe e gerencie todas as suas operações de automação do Telegram em tempo real</p>
+        </div>
+    </div>
+
+    <!-- Cards de Estatísticas -->
+    <div class="tasks-stats">
+        <div class="task-stat-card">
+            <div class="task-stat-icon">
+                <i class="fas fa-clock"></i>
+            </div>
+            <div class="task-stat-label">Tarefas Pendentes</div>
+            <div class="task-stat-value" id="pending-tasks-count">12</div>
+            <div class="task-stat-change">
+                <i class="fas fa-arrow-up"></i>
+                <span>+3 hoje</span>
+            </div>
+        </div>
+
+        <div class="task-stat-card">
+            <div class="task-stat-icon">
+                <i class="fas fa-play-circle"></i>
+            </div>
+            <div class="task-stat-label">Em Execução</div>
+            <div class="task-stat-value" id="running-tasks-count">3</div>
+            <div class="task-stat-change">
+                <i class="fas fa-sync-alt fa-spin"></i>
+                <span>Ativo</span>
+            </div>
+        </div>
+
+        <div class="task-stat-card">
+            <div class="task-stat-icon">
+                <i class="fas fa-check-circle"></i>
+            </div>
+            <div class="task-stat-label">Concluídas</div>
+            <div class="task-stat-value" id="completed-tasks-count">48</div>
+            <div class="task-stat-change">
+                <i class="fas fa-arrow-up"></i>
+                <span>+5 hoje</span>
+            </div>
+        </div>
+
+        <div class="task-stat-card">
+            <div class="task-stat-icon">
+                <i class="fas fa-user-plus"></i>
+            </div>
+            <div class="task-stat-label">Membros Adicionados</div>
+            <div class="task-stat-value" id="total-members-added">1,247</div>
+            <div class="task-stat-change">
+                <i class="fas fa-arrow-up"></i>
+                <span>+156 hoje</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Filtros e Busca -->
+    <div class="task-filters">
+        <button class="task-filter-btn active" data-filter="all">
+            <i class="fas fa-th"></i>
+            Todas
+        </button>
+        <button class="task-filter-btn" data-filter="pending">
+            <i class="fas fa-clock"></i>
+            Pendentes
+        </button>
+        <button class="task-filter-btn" data-filter="running">
+            <i class="fas fa-play-circle"></i>
+            Em Execução
+        </button>
+        <button class="task-filter-btn" data-filter="paused">
+            <i class="fas fa-pause-circle"></i>
+            Pausadas
+        </button>
+        <button class="task-filter-btn" data-filter="completed">
+            <i class="fas fa-check-circle"></i>
+            Concluídas
+        </button>
+
+        <div class="task-search-box">
+            <i class="fas fa-search"></i>
+            <input type="text" placeholder="Buscar tarefas..." id="task-search-input">
+        </div>
+    </div>
+
+    <!-- Lista de Tarefas -->
+    <div class="tasks-grid" id="tasks-list">
+        <!-- Exemplo de Card de Tarefa -->
+        <div class="task-card-enhanced" data-status="running">
+            <div class="task-card-header">
+                <div class="task-card-title-group">
+                    <div class="task-card-id">#TASK-001</div>
+                    <h3 class="task-card-title">
+                        <i class="fas fa-user-plus"></i>
+                        Adicionar Membros ao Grupo VIP
+                    </h3>
+                    <a href="#" class="task-card-group-link">
+                        <i class="fab fa-telegram"></i>
+                        @grupo_vip_exemplo
+                    </a>
+                </div>
+                <span class="task-status-badge running">
+                    <i class="fas fa-play-circle"></i>
+                    Em Execução
+                </span>
+            </div>
+
+            <!-- Progresso -->
+            <div class="task-card-progress">
+                <div class="task-progress-header">
+                    <span class="task-progress-label">Progresso</span>
+                    <span class="task-progress-value">245 / 500</span>
+                </div>
+                <div class="task-progress-bar">
+                    <div class="task-progress-fill" style="width: 49%"></div>
+                </div>
+            </div>
+
+            <!-- Metadados -->
+            <div class="task-card-meta">
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-users"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Sessões</div>
+                        <div class="task-meta-value">3 ativas</div>
+                    </div>
+                </div>
+
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-clock"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Tempo Restante</div>
+                        <div class="task-meta-value">~45 min</div>
+                    </div>
+                </div>
+
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-calendar"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Iniciada</div>
+                        <div class="task-meta-value">Hoje, 14:30</div>
+                    </div>
+                </div>
+
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-tachometer-alt"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Delay</div>
+                        <div class="task-meta-value">5s entre adds</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Ações -->
+            <div class="task-card-actions">
+                <button class="task-action-btn">
+                    <i class="fas fa-pause"></i>
+                    Pausar
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-eye"></i>
+                    Ver Logs
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-cog"></i>
+                    Editar
+                </button>
+            </div>
+        </div>
+
+        <!-- Tarefa Pausada -->
+        <div class="task-card-enhanced" data-status="paused">
+            <div class="task-card-header">
+                <div class="task-card-title-group">
+                    <div class="task-card-id">#TASK-002</div>
+                    <h3 class="task-card-title">
+                        <i class="fas fa-user-plus"></i>
+                        Adicionar ao Grupo Premium
+                    </h3>
+                    <a href="#" class="task-card-group-link">
+                        <i class="fab fa-telegram"></i>
+                        @grupo_premium
+                    </a>
+                </div>
+                <span class="task-status-badge paused">
+                    <i class="fas fa-pause-circle"></i>
+                    Pausada
+                </span>
+            </div>
+
+            <div class="task-card-progress">
+                <div class="task-progress-header">
+                    <span class="task-progress-label">Progresso</span>
+                    <span class="task-progress-value">120 / 300</span>
+                </div>
+                <div class="task-progress-bar">
+                    <div class="task-progress-fill" style="width: 40%"></div>
+                </div>
+            </div>
+
+            <div class="task-card-meta">
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-users"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Sessões</div>
+                        <div class="task-meta-value">2 pausadas</div>
+                    </div>
+                </div>
+
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-clock"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Pausada em</div>
+                        <div class="task-meta-value">Hoje, 15:20</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="task-card-actions">
+                <button class="task-action-btn primary">
+                    <i class="fas fa-play"></i>
+                    Retomar
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-eye"></i>
+                    Ver Logs
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-trash"></i>
+                    Excluir
+                </button>
+            </div>
+        </div>
+
+        <!-- Tarefa Concluída -->
+        <div class="task-card-enhanced" data-status="completed">
+            <div class="task-card-header">
+                <div class="task-card-title-group">
+                    <div class="task-card-id">#TASK-003</div>
+                    <h3 class="task-card-title">
+                        <i class="fas fa-user-plus"></i>
+                        Adicionar Membros Teste
+                    </h3>
+                    <a href="#" class="task-card-group-link">
+                        <i class="fab fa-telegram"></i>
+                        @grupo_teste
+                    </a>
+                </div>
+                <span class="task-status-badge completed">
+                    <i class="fas fa-check-circle"></i>
+                    Concluída
+                </span>
+            </div>
+
+            <div class="task-card-progress">
+                <div class="task-progress-header">
+                    <span class="task-progress-label">Progresso</span>
+                    <span class="task-progress-value">200 / 200</span>
+                </div>
+                <div class="task-progress-bar">
+                    <div class="task-progress-fill" style="width: 100%"></div>
+                </div>
+            </div>
+
+            <div class="task-card-meta">
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-check"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Adicionados</div>
+                        <div class="task-meta-value">200 membros</div>
+                    </div>
+                </div>
+
+                <div class="task-meta-item">
+                    <div class="task-meta-icon">
+                        <i class="fas fa-clock"></i>
+                    </div>
+                    <div class="task-meta-content">
+                        <div class="task-meta-label">Duração</div>
+                        <div class="task-meta-value">1h 25min</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="task-card-actions">
+                <button class="task-action-btn">
+                    <i class="fas fa-download"></i>
+                    Relatório
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-eye"></i>
+                    Ver Logs
+                </button>
+                <button class="task-action-btn">
+                    <i class="fas fa-trash"></i>
+                    Excluir
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+
+<!-- ========== SEÇÃO DE CONFIGURAÇÕES MELHORADA ========== -->
+
+<div class="settings-container">
+    <div class="settings-layout">
+        <!-- Sidebar de Navegação -->
+        <aside class="settings-sidebar">
+            <nav>
+                <a href="#general" class="settings-nav-item active">
+                    <i class="fas fa-cog"></i>
+                    <span>Geral</span>
+                </a>
+                <a href="#api" class="settings-nav-item">
+                    <i class="fas fa-key"></i>
+                    <span>API Telegram</span>
+                </a>
+                <a href="#sessions" class="settings-nav-item">
+                    <i class="fas fa-users"></i>
+                    <span>Sessões</span>
+                </a>
+                <a href="#automation" class="settings-nav-item">
+                    <i class="fas fa-robot"></i>
+                    <span>Automação</span>
+                </a>
+                <a href="#notifications" class="settings-nav-item">
+                    <i class="fas fa-bell"></i>
+                    <span>Notificações</span>
+                </a>
+                <a href="#security" class="settings-nav-item">
+                    <i class="fas fa-shield-alt"></i>
+                    <span>Segurança</span>
+                </a>
+                <a href="#advanced" class="settings-nav-item">
+                    <i class="fas fa-sliders-h"></i>
+                    <span>Avançado</span>
+                </a>
+            </nav>
+        </aside>
+
+        <!-- Conteúdo das Configurações -->
+        <div class="settings-content">
+            <!-- Configurações Gerais -->
+            <section class="settings-section" id="general">
+                <div class="settings-section-header">
+                    <h2 class="settings-section-title">
+                        <i class="fas fa-cog"></i>
+                        Configurações Gerais
+                    </h2>
+                    <p class="settings-section-desc">
+                        Personalize as configurações básicas do sistema
+                    </p>
+                </div>
+
+                <div class="settings-row">
+                    <div class="settings-field">
+                        <label class="settings-label">Nome do Workspace</label>
+                        <input type="text" class="settings-input" placeholder="Meu Workspace" value="Telegram Auto">
+                    </div>
+
+                    <div class="settings-field">
+                        <label class="settings-label">Fuso Horário</label>
+                        <select class="settings-select">
+                            <option>(UTC-03:00) Brasília</option>
+                            <option>(UTC-05:00) Nova York</option>
+                            <option>(UTC+00:00) Londres</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="settings-field">
+                    <label class="settings-label">Idioma da Interface</label>
+                    <select class="settings-select">
+                        <option selected>Português (Brasil)</option>
+                        <option>English (US)</option>
+                        <option>Español</option>
+                    </select>
+                </div>
+
+                <div class="info-card">
+                    <div class="info-card-icon">
+                        <i class="fas fa-info-circle"></i>
+                    </div>
+                    <div class="info-card-content">
+                        <h4>Dica:</h4>
+                        <p>Alterar o idioma recarregará a página automaticamente para aplicar as mudanças.</p>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Configurações de API -->
+            <section class="settings-section" id="api">
+                <div class="settings-section-header">
+                    <h2 class="settings-section-title">
+                        <i class="fas fa-key"></i>
+                        Credenciais da API do Telegram
+                    </h2>
+                    <p class="settings-section-desc">
+                        Configure suas credenciais de API para conectar ao Telegram
+                    </p>
+                </div>
+
+                <div class="settings-row">
+                    <div class="settings-field">
+                        <label class="settings-label">API ID</label>
+                        <input type="text" class="settings-input" placeholder="12345678">
+                    </div>
+
+                    <div class="settings-field">
+                        <label class="settings-label">API Hash</label>
+                        <input type="text" class="settings-input" placeholder="abcdef1234567890...">
+                    </div>
+                </div>
+
+                <div class="info-card">
+                    <div class="info-card-icon">
+                        <i class="fas fa-external-link-alt"></i>
+                    </div>
+                    <div class="info-card-content">
+                        <h4>Como obter suas credenciais?</h4>
+                        <p>Acesse <a href="https://my.telegram.org/apps" target="_blank" style="color: #ef4444;">my.telegram.org/apps</a> e crie um novo aplicativo para obter seu API ID e API Hash.</p>
+                    </div>
+                </div>
+
+                <div class="settings-actions">
+                    <button class="settings-btn settings-btn-primary">
+                        <i class="fas fa-save"></i>
+                        Salvar Credenciais
+                    </button>
+                    <button class="settings-btn settings-btn-secondary">
+                        <i class="fas fa-sync-alt"></i>
+                        Testar Conexão
+                    </button>
+                </div>
+            </section>
+
+            <!-- Configurações de Automação -->
+            <section class="settings-section" id="automation">
+                <div class="settings-section-header">
+                    <h2 class="settings-section-title">
+                        <i class="fas fa-robot"></i>
+                        Configurações de Automação
+                    </h2>
+                    <p class="settings-section-desc">
+                        Configure os comportamentos automáticos do sistema
+                    </p>
+                </div>
+
+                <!-- Toggles -->
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Modo VPS Leve</div>
+                        <div class="settings-toggle-desc">Executa apenas uma tarefa por vez para economizar recursos</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" checked>
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Auto-Start em Tarefas</div>
+                        <div class="settings-toggle-desc">Inicia automaticamente tarefas pendentes ao ligar o sistema</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Retomar Tarefas Pausadas</div>
+                        <div class="settings-toggle-desc">Retoma automaticamente tarefas que foram pausadas por erros temporários</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" checked>
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <!-- Limites -->
+                <div class="settings-row">
+                    <div class="settings-field">
+                        <label class="settings-label">Membros por Sessão (Padrão)</label>
+                        <input type="number" class="settings-input" value="50" min="1" max="200">
+                    </div>
+
+                    <div class="settings-field">
+                        <label class="settings-label">Delay Entre Adições (segundos)</label>
+                        <input type="number" class="settings-input" value="5" min="1" max="60">
+                    </div>
+                </div>
+
+                <div class="settings-row">
+                    <div class="settings-field">
+                        <label class="settings-label">Delay Entre Sessões (segundos)</label>
+                        <input type="number" class="settings-input" value="60" min="10" max="300">
+                    </div>
+
+                    <div class="settings-field">
+                        <label class="settings-label">Timeout de Operações (segundos)</label>
+                        <input type="number" class="settings-input" value="15" min="5" max="60">
+                    </div>
+                </div>
+
+                <div class="settings-actions">
+                    <button class="settings-btn settings-btn-primary">
+                        <i class="fas fa-save"></i>
+                        Salvar Configurações
+                    </button>
+                    <button class="settings-btn settings-btn-secondary">
+                        <i class="fas fa-undo"></i>
+                        Restaurar Padrões
+                    </button>
+                </div>
+            </section>
+
+            <!-- Configurações de Segurança -->
+            <section class="settings-section" id="security">
+                <div class="settings-section-header">
+                    <h2 class="settings-section-title">
+                        <i class="fas fa-shield-alt"></i>
+                        Segurança e Privacidade
+                    </h2>
+                    <p class="settings-section-desc">
+                        Proteja sua conta e seus dados
+                    </p>
+                </div>
+
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Encriptação de Sessões</div>
+                        <div class="settings-toggle-desc">Armazena arquivos de sessão com criptografia adicional</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" checked>
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Logs Detalhados</div>
+                        <div class="settings-toggle-desc">Registra ações detalhadas para auditoria (pode ocupar mais espaço)</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div class="settings-toggle">
+                    <div class="settings-toggle-info">
+                        <div class="settings-toggle-title">Limpeza Automática de Logs</div>
+                        <div class="settings-toggle-desc">Remove logs com mais de 30 dias automaticamente</div>
+                    </div>
+                    <label class="toggle-switch">
+                        <input type="checkbox" checked>
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+
+                <div class="settings-field">
+                    <label class="settings-label">Senha do Painel (opcional)</label>
+                    <input type="password" class="settings-input" placeholder="••••••••">
+                </div>
+
+                <div class="settings-actions">
+                    <button class="settings-btn settings-btn-primary">
+                        <i class="fas fa-save"></i>
+                        Salvar Configurações
+                    </button>
+                </div>
+            </section>
+        </div>
+    </div>
+</div>
+
+
+<!-- ========== JAVASCRIPT NECESSÁRIO ========== -->
+
+<script>
+// Filtros de Tarefas
+document.querySelectorAll('.task-filter-btn').forEach(btn => {
+    btn.addEventListener('click', function() {
+        // Remove active de todos
+        document.querySelectorAll('.task-filter-btn').forEach(b => b.classList.remove('active'));
+        // Adiciona active no clicado
+        this.classList.add('active');
+        
+        const filter = this.dataset.filter;
+        filterTasks(filter);
+    });
+});
+
+function filterTasks(filter) {
+    const tasks = document.querySelectorAll('.task-card-enhanced');
+    tasks.forEach(task => {
+        if (filter === 'all') {
+            task.style.display = 'block';
+        } else {
+            const status = task.dataset.status;
+            task.style.display = status === filter ? 'block' : 'none';
+        }
+    });
+}
+
+// Busca de Tarefas
+document.getElementById('task-search-input')?.addEventListener('input', function(e) {
+    const search = e.target.value.toLowerCase();
+    const tasks = document.querySelectorAll('.task-card-enhanced');
+    
+    tasks.forEach(task => {
+        const title = task.querySelector('.task-card-title').textContent.toLowerCase();
+        const id = task.querySelector('.task-card-id').textContent.toLowerCase();
+        const group = task.querySelector('.task-card-group-link').textContent.toLowerCase();
+        
+        if (title.includes(search) || id.includes(search) || group.includes(search)) {
+            task.style.display = 'block';
+        } else {
+            task.style.display = 'none';
+        }
+    });
+});
+
+// Navegação de Configurações
+document.querySelectorAll('.settings-nav-item').forEach(item => {
+    item.addEventListener('click', function(e) {
+        e.preventDefault();
+        
+        // Remove active de todos
+        document.querySelectorAll('.settings-nav-item').forEach(i => i.classList.remove('active'));
+        // Adiciona active no clicado
+        this.classList.add('active');
+        
+        // Scroll suave até a seção
+        const target = this.getAttribute('href');
+        document.querySelector(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+});
+
+// Animação de Números
+function animateValue(element, start, end, duration) {
+    const range = end - start;
+    const increment = range / (duration / 16);
+    let current = start;
+    
+    const timer = setInterval(() => {
+        current += increment;
+        if ((increment > 0 && current >= end) || (increment < 0 && current <= end)) {
+            current = end;
+            clearInterval(timer);
+        }
+        element.textContent = Math.floor(current);
+    }, 16);
+}
+
+// Anima estatísticas ao carregar
+window.addEventListener('load', () => {
+    const stats = [
+        { id: 'pending-tasks-count', value: 12 },
+        { id: 'running-tasks-count', value: 3 },
+        { id: 'completed-tasks-count', value: 48 },
+        { id: 'total-members-added', value: 1247 }
+    ];
+    
+    stats.forEach(stat => {
+        const element = document.getElementById(stat.id);
+        if (element) {
+            animateValue(element, 0, stat.value, 1000);
+        }
+    });
+});
+</script>
