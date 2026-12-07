@@ -362,14 +362,16 @@ def expired_session_waits(data_dir, session_names):
     return expired
 
 
-def place_session_on_wait(data_dir, session_name, error):
+def place_session_on_wait(data_dir, session_name, error, seconds_override=None):
     """Persist an account restriction so every worker skips this session.
 
     Telegram supplies a duration for FloodWait.  Spam restrictions do not have
     one, so use a conservative 24-hour wait and let the user retry it later.
     """
     seconds = max(1, int(getattr(error, 'seconds', 0) or 0))
-    if session_auth_error(error) is not None:
+    if seconds_override is not None:
+        seconds = max(1, int(seconds_override))
+    elif session_auth_error(error) is not None:
         seconds = 300  # Recheck later; authorization still requires reconnecting the account.
     elif not getattr(error, 'seconds', None):
         seconds = 24 * 60 * 60
@@ -897,6 +899,9 @@ class CampaignStore:
             with self.db() as conn:
                 conn.execute("UPDATE group_member_counts SET count=?,updated=?,error='' WHERE group_id=?", (count, time.time(), group['id']))
         except Exception as error:
+            if transient_request(error) and not sqlite_lock_error(error):
+                place_session_on_wait(os.path.dirname(self.path), group.get('creator'), error,
+                                      seconds_override=30)
             if isinstance(error, GroupAccessError) or type(error).__name__ in {
                 'ChannelPrivateError', 'ChannelInvalidError', 'ChatIdInvalidError',
                 'ChatForbiddenError', 'UserBannedInChannelError', 'ChatAdminRequiredError'}:
@@ -2372,6 +2377,16 @@ class TelegramCampaignGateway:
                     cause = error.__cause__
                     if cause and type(cause).__name__ == 'FloodWaitError':
                         place_session_on_wait(data_dir, name, cause)
+                    elif cause and transient_request(cause) and not sqlite_lock_error(cause):
+                        place_session_on_wait(data_dir, name, cause,
+                                              seconds_override=error.retry_after or 30)
+                        clear_collector = getattr(self, 'clear_source_collector', None)
+                        if clear_collector:
+                            clear_collector(source, name)
+                        store.event_recent(cid,
+                            f'Sessão {name}: conexão instável durante a atualização dos hashes. '
+                            'A conta fica temporariamente indisponível e outra sessão poderá retomar a coleta.',
+                            seconds=60)
                     store.event_recent(cid, str(error), seconds=300)
                     continue
                 if session_auth_error(error) is not None:
@@ -2875,6 +2890,8 @@ class TelegramCampaignGateway:
                 else:
                     if transient_request(error):
                         self.confirmation_account_retry[name] = time.monotonic() + 30
+                        if data_dir and not sqlite_lock_error(error):
+                            place_session_on_wait(data_dir, name, error, seconds_override=30)
                     audit(f'Sessão {name}: consulta de confirmação indisponível ({type(error).__name__}: {str(error)[:200] or "prazo de resposta excedido"}); verificando por outra conta disponível.')
             if tried >= 3:
                 if candidates:
@@ -3947,7 +3964,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         fields = ('session_name', 'first_name', 'last_name', 'name', 'username', 'phone', 'active', 'status')
         sessions = [
             {field: account[field] for field in fields if field in account}
-            for account in get_sessions(username).load_sessions()
+            for account in get_sessions(username).load_sessions(force_reload=True)
         ]
         return jsonify(success=True, sessions=sessions, reservations=reservations)
 

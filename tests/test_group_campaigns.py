@@ -397,6 +397,38 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any('aguardando liberação do Telegram' in event['message'] for event in events))
             self.assertFalse(any('coleta da origem não concluída' in event['message'] for event in events))
 
+    async def test_source_timeout_cools_failed_session_and_releases_hash_collector(self):
+        from group_campaigns import SourceLookupPendingError, session_wait_until
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Source timeout'}, ['offline', 'healthy'])
+            store.state(cid, 'running')
+            source = 'https://t.me/source'
+            store.import_leads('leads.json', json.dumps([{
+                'id': 123, 'source_group_link': source,
+            }]).encode(), cid=cid)
+            store.register_source_collector(cid, source, 'offline')
+            gateway = TelegramCampaignGateway({'data_dir': directory}, {'offline': {}, 'healthy': {}}, ())
+            gateway.client = AsyncMock(return_value=AsyncMock())
+            gateway.get_source_collector = lambda link: store.get_source_collector(cid, link)
+            gateway.register_source_collector = lambda link, name: store.register_source_collector(cid, link, name)
+            gateway.clear_source_collector = lambda link, name: store.clear_source_collector(cid, link, name)
+            calls = []
+
+            async def resolve(client, name, payload):
+                calls.append(name)
+                if name == 'offline':
+                    raise SourceLookupPendingError('Consulta interrompida', retry_after=30) from TimeoutError('conexão caiu')
+
+            gateway.resolve_lead = AsyncMock(side_effect=resolve)
+
+            self.assertFalse(await gateway.prepare_sources(store, cid, ['offline', 'healthy']))
+            self.assertIsNotNone(session_wait_until(directory, 'offline'))
+            self.assertIsNone(store.get_source_collector(cid, source))
+
+            self.assertTrue(await gateway.prepare_sources(store, cid, ['offline', 'healthy']))
+            self.assertEqual(calls, ['offline', 'healthy'])
+
     async def test_removed_source_collector_is_replaced_without_sharing_references(self):
         source = 'https://t.me/source'
         with tempfile.TemporaryDirectory() as directory:
@@ -746,6 +778,29 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.assertEqual([call.args[1] for call in gateway.peer.await_args_list], ['sender', 'owner'])
         self.assertEqual(type(owner.await_args.args[0]).__name__, 'GetParticipantRequest')
+
+    async def test_confirmation_timeout_persists_short_session_cooldown_and_rotates(self):
+        from telethon.tl.types import InputUser
+        from group_campaigns import session_wait_until
+        with tempfile.TemporaryDirectory() as directory:
+            gateway = TelegramCampaignGateway({'data_dir': directory}, {'offline': {}, 'healthy': {}}, ())
+            healthy = AsyncMock(return_value=SimpleNamespace(participant=SimpleNamespace()))
+            healthy.get_input_entity.return_value = InputUser(123, 456)
+
+            async def peer(group, name):
+                if name == 'offline':
+                    raise TimeoutError('tempo limite excedido')
+                return healthy, 'peer'
+
+            gateway.peer = AsyncMock(side_effect=peer)
+            confirmed = await gateway.check_delivery(
+                {'creator': 'offline'},
+                {'id': 7, 'resolved_id': '123', 'session_name': 'offline'})
+
+            self.assertTrue(confirmed)
+            self.assertEqual([call.args[1] for call in gateway.peer.await_args_list], ['offline', 'healthy'])
+            self.assertIsNotNone(session_wait_until(directory, 'offline'))
+            self.assertEqual(type(healthy.await_args.args[0]).__name__, 'GetParticipantRequest')
 
     async def test_identity_timeout_is_temporary_not_an_invalid_lead(self):
         from group_campaigns import SourceLookupPendingError
