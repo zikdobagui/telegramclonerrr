@@ -4,6 +4,7 @@ Sistema de Criação de Sessões via Telefone e Código
 
 import asyncio
 import os
+import threading
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneNumberInvalidError
 from logger import log_info, log_error, log_warning
@@ -18,22 +19,41 @@ class SessionCreator:
         self.phone_code_hash = None
         self.loop = asyncio.new_event_loop()  # Cria loop dedicado
         self.thread = None
+        self.owner = None
+        self.operation_lock = threading.Lock()
         
     def run_in_loop(self, coro):
         """Executa uma coroutine no loop dedicado desta sessão"""
-        if not self.loop.is_running():
-            # Inicia o loop em uma thread se ainda não está rodando
-            import threading
-            def run_loop():
-                asyncio.set_event_loop(self.loop)
-                self.loop.run_forever()
-            
-            self.thread = threading.Thread(target=run_loop, daemon=True)
-            self.thread.start()
-        
-        # Agenda a coroutine no loop
-        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        return future.result(timeout=30)
+        if not self.operation_lock.acquire(blocking=False):
+            coro.close()
+            return False, 'Já existe uma solicitação para esta sessão. Aguarde a resposta.'
+        try:
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run_loop, daemon=True)
+                self.thread.start()
+            if self.loop.is_closed():
+                coro.close()
+                return False, 'Sessão expirada. Solicite um novo código.'
+            future = asyncio.run_coroutine_threadsafe(asyncio.wait_for(coro, timeout=18), self.loop)
+            try:
+                return future.result(timeout=20)
+            except TimeoutError:
+                future.cancel()
+                return False, 'O Telegram demorou a responder. Aguarde um momento e tente novamente.'
+        finally:
+            self.operation_lock.release()
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(self.loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self.loop.close()
     
     async def send_code(self):
         """Envia código de verificação para o telefone"""
@@ -43,7 +63,8 @@ class SessionCreator:
             session_path = os.path.join(self.sessions_dir, session_name)
             
             # Cria cliente
-            self.client = TelegramClient(session_path, self.api_id, self.api_hash)
+            self.client = TelegramClient(session_path, self.api_id, self.api_hash, timeout=6,
+                                         connection_retries=1, request_retries=1, flood_sleep_threshold=0)
             await self.client.connect()
             
             # Envia código
@@ -71,14 +92,7 @@ class SessionCreator:
             
             # Tenta fazer login com o código
             try:
-                await self.client.sign_in(self.phone, code, phone_code_hash=self.phone_code_hash)
-                
-                # Garante que está conectado antes de pegar info
-                if not self.client.is_connected():
-                    await self.client.connect()
-                
-                # Sucesso! Pega informações do usuário
-                me = await self.client.get_me()
+                me = await self.client.sign_in(self.phone, code, phone_code_hash=self.phone_code_hash)
                 log_info(f"✅ Login bem-sucedido: {me.first_name} ({self.phone})")
                 
                 # Prepara dados do usuário
@@ -113,14 +127,7 @@ class SessionCreator:
             if not self.client:
                 return False, "Sessão não iniciada"
             
-            await self.client.sign_in(password=password)
-            
-            # Garante que está conectado antes de pegar info
-            if not self.client.is_connected():
-                await self.client.connect()
-            
-            # Sucesso! Pega informações do usuário
-            me = await self.client.get_me()
+            me = await self.client.sign_in(password=password)
             log_info(f"✅ Login 2FA bem-sucedido: {me.first_name} ({self.phone})")
             
             # Prepara dados do usuário
@@ -143,26 +150,37 @@ class SessionCreator:
         """Cancela o processo de criação"""
         try:
             if self.client:
-                await self.client.disconnect()
-            if self.loop and self.loop.is_running():
-                self.loop.call_soon_threadsafe(self.loop.stop)
-            return True
-        except:
-            return False
+                await asyncio.wait_for(self.client.disconnect(), timeout=3)
+        except Exception as error:
+            log_warning(f'Falha ao encerrar criação de sessão: {type(error).__name__}')
+        finally:
+            self.loop.call_soon(self.loop.stop)
+
+    def close(self):
+        if self.loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.cancel(), self.loop)
 
 
 # Dicionário global para armazenar sessões em criação com seus loops
 active_session_creators = {}
+_creators_lock = threading.Lock()
 
-def get_session_creator(session_id):
+def get_session_creator(session_id, owner):
     """Pega um SessionCreator"""
-    return active_session_creators.get(session_id)
+    creator = active_session_creators.get(session_id)
+    return creator if creator and creator.owner == owner else None
 
 def set_session_creator(session_id, creator):
     """Armazena um SessionCreator"""
-    active_session_creators[session_id] = creator
+    with _creators_lock:
+        if any(item.owner == creator.owner and item.phone == creator.phone for item in active_session_creators.values()):
+            return False
+        active_session_creators[session_id] = creator
+        return True
 
 def remove_session_creator(session_id):
     """Remove um SessionCreator"""
-    if session_id in active_session_creators:
-        del active_session_creators[session_id]
+    with _creators_lock:
+        creator = active_session_creators.pop(session_id, None)
+    if creator:
+        creator.close()

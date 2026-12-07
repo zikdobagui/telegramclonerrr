@@ -266,9 +266,7 @@
 
                 if (data.success) {
                     showSuccess('Conta criada. Abrindo seu painel…');
-                    setTimeout(() => {
-                        window.location.href = '/';
-                    }, 700);
+                    window.location.assign('/');
                 } else {
                     showError(data.error || 'Não foi possivel criar a conta.');
                     setAuthBusy(registerForm, false);

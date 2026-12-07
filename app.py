@@ -8,9 +8,11 @@ import tempfile
 import shutil
 import sys
 import random
+import re
+from uuid import uuid4
 import asyncio
 import subprocess
-from functools import wraps
+from functools import lru_cache, wraps
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from session_manager import SessionManager
@@ -1280,15 +1282,6 @@ def register():
     success, message = user_manager.create_user(username, password)
     
     if success:
-        # Confirma que o usuário foi persistido antes de responder e já inicia
-        # a sessão. Isso evita uma segunda digitação da senha logo após o cadastro.
-        if not user_manager.authenticate(username, password):
-            log_error(f"Falha ao validar usuário recém-registrado: {username}")
-            return jsonify({
-                'success': False,
-                'error': 'A conta não pôde ser confirmada. Tente novamente.'
-            }), 500
-
         session['username'] = username
         session.permanent = True
         log_info(f"✅ Novo usuário registrado: {username}")
@@ -2565,13 +2558,28 @@ def validate_all_sessions():
         log_error(f'❌ Erro ao validar sessões: {e}')
         return jsonify({'success': False, 'error': str(e)}), 500
 
+@lru_cache(maxsize=64)
+def count_member_file_version(file_path, version):
+    members = load_members_from_file(file_path)
+    return len(members), sum(not member.get('added', False) for member in members)
+
+
+def count_member_file(file_path):
+    if not file_path:
+        return 0, 0
+    try:
+        stat = os.stat(file_path)
+    except FileNotFoundError:
+        return 0, 0
+    return count_member_file_version(file_path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
 @app.route('/api/members/stats', methods=['GET'])
 @login_required
 def members_stats():
     paths = get_user_paths()
-    all_members = load_members_from_file(paths['members_file'])
-    pending = [member for member in all_members if not member.get('added', False)]
-    file_added = len(all_members) - len(pending)
+    file_total, file_pending = count_member_file(paths['members_file'])
+    file_added = file_total - file_pending
 
     automation_manager.load_config()
     tasks = automation_manager.config.get('groups', [])
@@ -2599,7 +2607,7 @@ def members_stats():
         members_total = int(task.get('members_total') or 0)
         if not members_total:
             task_file = get_task_members_file(task, paths)
-            members_total = len(load_members_from_file(task_file)) if task_file and os.path.exists(task_file) else 0
+            members_total = count_member_file(task_file)[0]
         task_members_total += members_total
 
         session_stats = task.get('session_stats') or {}
@@ -2631,17 +2639,17 @@ def members_stats():
     added = task_added_total if task_added_total else file_added
     failed = task_failed_total
     processed = added + failed
-    pending_goal = max(0, task_target_total - task_added_total) if task_target_total else len(pending)
-    total_reference = max(len(all_members), task_members_total, task_target_total)
+    pending_goal = max(0, task_target_total - task_added_total) if task_target_total else file_pending
+    total_reference = max(file_total, task_members_total, task_target_total)
     success_rate = round((added / processed) * 100, 1) if processed else 0
 
     return jsonify({
         'total': total_reference,
-        'extracted_total': len(all_members),
+        'extracted_total': file_total,
         'task_members_total': task_members_total,
         'target_total': task_target_total,
         'pending': pending_goal,
-        'file_pending': len(pending),
+        'file_pending': file_pending,
         'added': added,
         'failed': failed,
         'processed': processed,
@@ -6373,6 +6381,22 @@ def stop_clone(clone_id):
 
 # ========== ENDPOINTS DE CRIAÇÃO DE SESSÃO ==========
 
+created_session_save_lock = threading.Lock()
+
+
+def save_created_session(username, session_info):
+    manager = get_session_manager_instance(username)
+    with created_session_save_lock:
+        sessions = manager.load_sessions(force_reload=True)
+        for index, existing in enumerate(sessions):
+            if existing.get('session_name') == session_info['session_name']:
+                sessions[index] = {**existing, **session_info, 'flood_until': None}
+                break
+        else:
+            sessions.append(session_info)
+        manager.save_sessions()
+
+
 @app.route('/api/sessions/create/send-code', methods=['POST'])
 @login_required
 def send_session_code():
@@ -6381,8 +6405,9 @@ def send_session_code():
         data = request.get_json()
         phone = data.get('phone', '').strip()
         
-        if not phone:
-            return jsonify({'success': False, 'error': 'Telefone é obrigatório'}), 400
+        phone = re.sub(r'[\s()-]', '', phone)
+        if not re.fullmatch(r'\+[1-9][0-9]{8,14}', phone):
+            return jsonify({'success': False, 'error': 'Informe um telefone válido com DDI.'}), 400
         
         # Pega API credentials
         api_creds = load_api_config()
@@ -6397,18 +6422,25 @@ def send_session_code():
         sessions_dir = paths['sessions_dir']
         
         # Cria ID único para esta sessão em criação
-        import time
-        session_id = f"create_{int(time.time())}"
+        session_id = uuid4().hex
         
         # Cria SessionCreator com loop dedicado
         creator = SessionCreator(api_id, api_hash, phone, sessions_dir)
-        
-        # Envia código usando o loop dedicado
-        success, message = creator.run_in_loop(creator.send_code())
+        creator.owner = session['username']
+        if not set_session_creator(session_id, creator):
+            creator.loop.close()
+            return jsonify({'success': False, 'error': 'Já existe um código solicitado para este telefone. Use o código recebido ou aguarde a solicitação expirar.'}), 409
+
+        success = False
+        try:
+            success, message = creator.run_in_loop(creator.send_code())
+            if success:
+                creator.loop.call_soon_threadsafe(creator.loop.call_later, 300, remove_session_creator, session_id)
+        finally:
+            if not success:
+                remove_session_creator(session_id)
         
         if success:
-            # Armazena creator para uso posterior
-            set_session_creator(session_id, creator)
             return jsonify({
                 'success': True,
                 'session_id': session_id,
@@ -6434,7 +6466,7 @@ def verify_session_code():
             return jsonify({'success': False, 'error': 'Dados incompletos'}), 400
         
         # Pega creator
-        creator = get_session_creator(session_id)
+        creator = get_session_creator(session_id, session['username'])
         if not creator:
             return jsonify({'success': False, 'error': 'Sessão expirada. Envie o código novamente.'}), 400
         
@@ -6457,11 +6489,10 @@ def verify_session_code():
             }
             
             # Salva no session_manager
-            session_manager.sessions.append(session_info)
-            session_manager.save_sessions()
-            
-            # Remove creator
-            remove_session_creator(session_id)
+            try:
+                save_created_session(session['username'], session_info)
+            finally:
+                remove_session_creator(session_id)
             
             return jsonify({
                 'success': True,
@@ -6497,7 +6528,7 @@ def verify_session_password():
             return jsonify({'success': False, 'error': 'Dados incompletos'}), 400
         
         # Pega creator
-        creator = get_session_creator(session_id)
+        creator = get_session_creator(session_id, session['username'])
         if not creator:
             return jsonify({'success': False, 'error': 'Sessão expirada'}), 400
         
@@ -6520,11 +6551,10 @@ def verify_session_password():
             }
             
             # Salva no session_manager
-            session_manager.sessions.append(session_info)
-            session_manager.save_sessions()
-            
-            # Remove creator
-            remove_session_creator(session_id)
+            try:
+                save_created_session(session['username'], session_info)
+            finally:
+                remove_session_creator(session_id)
             
             return jsonify({
                 'success': True,

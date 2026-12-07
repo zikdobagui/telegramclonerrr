@@ -1732,6 +1732,35 @@ class CampaignStore:
                 result['campaigns'].append(task)
             return result
 
+    def dashboard_summary(self):
+        with self.db() as conn:
+            assigned = conn.execute(
+                """SELECT count(*) FROM (
+                    SELECT cl.campaign_id, COALESCE(l.canonical_id, l.id)
+                    FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
+                    GROUP BY cl.campaign_id, COALESCE(l.canonical_id, l.id)
+                )"""
+            ).fetchone()[0]
+            tasks = [dict(row) for row in conn.execute('SELECT id, name, status FROM campaigns ORDER BY id DESC')]
+            added = dict(conn.execute(
+                """WITH selected AS (
+                    SELECT DISTINCT cl.campaign_id, COALESCE(l.canonical_id, l.id) AS lead_id
+                    FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
+                )
+                SELECT d.campaign_id, count(*)
+                FROM deliveries d JOIN leads l ON l.id=d.lead_id
+                JOIN selected s ON s.campaign_id=d.campaign_id AND s.lead_id=COALESCE(l.canonical_id, l.id)
+                WHERE d.status='added' GROUP BY d.campaign_id"""
+            ))
+            groups = {}
+            for row in conn.execute("""SELECT g.campaign_id, g.status FROM groups g
+                                       JOIN campaigns c ON c.id=g.campaign_id WHERE c.status='running' AND g.current=1"""):
+                groups.setdefault(row['campaign_id'], []).append({'status': row['status']})
+            for task in tasks:
+                task['counts'] = {'added': added.get(task['id'], 0)}
+                task['groups'] = groups.get(task['id'], [])
+            return {'assigned_leads': assigned, 'campaigns': tasks}
+
 
 async def grant_full_group_admin(client, peer, user, rank=''):
     from telethon.tl.functions.channels import EditAdminRequest
@@ -3544,7 +3573,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                              list_usernames=None, get_background_api=None):
     from flask import request, jsonify, session
     workers = {}
-    initialized = set()
+    stores = {}
     known_users = set()
     guard = threading.RLock()
     group_actions_busy = set()
@@ -3565,12 +3594,14 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
 
 
     def store_for(username):
-        store = CampaignStore(get_paths(username)['data_dir'])
         with guard:
-            known_users.add(username)
-            if store.path not in initialized:
+            directory = get_paths(username)['data_dir']
+            store = stores.get(directory)
+            if store is None or not os.path.isfile(store.path):
+                store = CampaignStore(directory)
                 store.recover()
-                initialized.add(store.path)
+                stores[directory] = store
+            known_users.add(username)
         return store
 
     def start_worker(username, cid, resuming=False):
@@ -3642,9 +3673,17 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 except Exception as error:
                     store.event(cid, f'Erro ao reiniciar o executor: {error}. A tarefa continua marcada como ativa.')
                 finally:
-                    with guard:
-                        worker_sessions.pop(key, None)
-                        refresh_worker_lock(username)
+                    try:
+                        with store.db() as conn:
+                            conn.execute("""UPDATE deliveries
+                                            SET status='unknown', error='Executor encerrado durante a pausa. Resultado pendente de confirmação.'
+                                            WHERE campaign_id=? AND status='sending'
+                                              AND EXISTS (SELECT 1 FROM campaigns WHERE id=? AND status='paused')""",
+                                         (cid, cid))
+                    finally:
+                        with guard:
+                            worker_sessions.pop(key, None)
+                            refresh_worker_lock(username)
 
             worker = threading.Thread(target=run, daemon=True)
             workers[key] = worker
@@ -3701,7 +3740,11 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
     def campaign_event_stream():
         from flask import Response
         store = store_for(session['username'])
-        cursor = max(0, int(request.headers.get('Last-Event-ID') or request.args.get('after', 0)))
+        after = request.headers.get('Last-Event-ID') or request.args.get('after')
+        if after is None and request.args.get('tail') == '1':
+            with store.db() as conn:
+                after = conn.execute('SELECT COALESCE(MAX(id), 0) FROM events').fetchone()[0]
+        cursor = max(0, int(after or 0))
 
         def generate():
             nonlocal cursor
@@ -3719,7 +3762,7 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                     yield f'id: {cursor}\ndata: {json.dumps(rows, ensure_ascii=False)}\n\n'
                 else:
                     yield ': heartbeat\n\n'
-                time.sleep(1)
+                time.sleep(3)
 
         return Response(generate(), mimetype='text/event-stream', headers={
             'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no'})
@@ -3760,6 +3803,15 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
             for account in get_sessions(username).load_sessions()
         ]
         return jsonify(success=True, sessions=sessions, reservations=reservations)
+
+    @app.route('/api/group-campaigns/summary', methods=['GET'])
+    @endpoint
+    def campaign_dashboard_summary():
+        username = session['username']
+        result = store_for(username).dashboard_summary()
+        with guard:
+            result['worker_active'] = worker_busy(username)
+        return jsonify(success=True, **result)
 
     @app.route('/api/group-campaigns', methods=['GET', 'POST'])
     @endpoint

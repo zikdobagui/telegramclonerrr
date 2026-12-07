@@ -39,7 +39,7 @@ function getFloodAdvice(info = {}) {
 }
 
 async function refreshActiveTab(silent = true) {
-    if (liveRefreshBusy) return;
+    if (liveRefreshBusy || document.hidden) return;
     liveRefreshBusy = true;
 
     try {
@@ -137,7 +137,6 @@ socket.on('process_update', (data) => {
         if (data.status === 'completed') {
             addLog('import-logs', data.message || 'Importação concluída.', 'success');
             loadSessions();
-            loadDashboard();
             showNotification(data.message || 'Importação concluída!', 'success', 8000);
         }
         if (data.status === 'error') {
@@ -146,7 +145,7 @@ socket.on('process_update', (data) => {
         }
     }
     if (activeTab === 'dashboard') {
-        loadDashboard();
+        if (!document.hidden && ['completed', 'error', 'cancelled'].includes(data.status)) loadDashboard();
         const healthText = document.getElementById('dash-health-text');
         if (healthText && data.status === 'running') {
             healthText.textContent = `${data.title || 'Processo'} em andamento: ${data.message || ''}`;
@@ -1822,6 +1821,7 @@ function renderStatsTaskBreakdown(tasks) {
 }
 
 let dashboardLoadVersion = 0;
+let dashboardRequest = null;
 
 function renderDashboardCharts(sessions, tasks, campaigns, members, campaignAdded, assignedLeads) {
     const colors = ['#72c6b2', '#e3b86a', '#92a6af', '#71b5cc', '#a3c9ba'];
@@ -1864,7 +1864,14 @@ function renderDashboardCharts(sessions, tasks, campaigns, members, campaignAdde
     ]);
 }
 
-async function loadDashboard() {
+function loadDashboard() {
+    if (!dashboardRequest) {
+        dashboardRequest = refreshDashboard().finally(() => { dashboardRequest = null; });
+    }
+    return dashboardRequest;
+}
+
+async function refreshDashboard() {
     const version = ++dashboardLoadVersion;
     try {
         const responses = await Promise.all([
@@ -1873,7 +1880,7 @@ async function loadDashboard() {
             fetch('/api/tasks', {cache: 'no-store'}),
             fetch('/api/session/locks', {cache: 'no-store'}),
             fetch('/api/processes', {cache: 'no-store'}),
-            fetch('/api/group-campaigns', {cache: 'no-store'})
+            fetch('/api/group-campaigns/summary', {cache: 'no-store'})
         ]);
 
         if (responses.some(response => !response.ok)) throw new Error('Falha ao consultar indicadores');

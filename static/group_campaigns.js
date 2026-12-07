@@ -59,7 +59,7 @@
     }
     function startLogStream() {
         if (logStream) return;
-        logStream = new EventSource('/api/group-campaigns/events/stream');
+        logStream = new EventSource('/api/group-campaigns/events/stream?tail=1');
         logStream.onopen = () => updateStreamState('live');
         logStream.onerror = () => updateStreamState('reconnecting');
         logStream.onmessage = message => {
@@ -77,6 +77,16 @@
                 updateLogs(id);
             }
         };
+    }
+
+    function syncLogStream() {
+        if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden && selectedTaskId !== null) {
+            startLogStream();
+        } else if (logStream) {
+            logStream.close();
+            logStream = null;
+            updateStreamState('connecting');
+        }
     }
 
     const percent = (value, total) => total > 0 ? Math.min(100, Math.max(0, Math.round(value / total * 100))) : 0;
@@ -325,6 +335,7 @@
             (editor ? el('campaign-view-editor') : el('campaign-view-list')).setAttribute('aria-current', 'page');
         }
         applyTaskView();
+        syncLogStream();
         if (target.tagName === 'DETAILS') target.open = true;
         target.scrollIntoView({behavior:'smooth', block:'start'});
     }
@@ -375,6 +386,7 @@
             window.history.pushState(window.history.state, '', url);
         }
         applyTaskView();
+        syncLogStream();
         if (id !== null) {
             const task = el('campaign-list').querySelector(`[data-task-id="${id}"]`);
             task.querySelector('.gc-history').open = true;
@@ -544,7 +556,10 @@
             const openDetails = new Set([...el('campaign-list').querySelectorAll('details[open][data-detail]')].map(detail => detail.dataset.detail));
             const logScroll = new Map([...el('campaign-list').querySelectorAll('.gc-history')].map(history => [history.dataset.detail, history.querySelector('.gc-log-list')?.scrollTop || 0]));
             el('campaign-list').innerHTML = data.campaigns.map(task => {
-                const busy = (data.active_worker_ids || []).includes(task.id) || task.status === 'running';
+                const draining = task.status !== 'running' && (data.active_worker_ids || []).includes(task.id);
+                const busy = draining || task.status === 'running';
+                const stateLabel = draining ? 'Pausando…' : task.execution_state === 'reconciling' ? 'Verificando resultados' : labels[task.status] || task.status;
+                const editHint = draining ? 'Aguardando as operações em curso. A edição será liberada automaticamente.' : 'Pause para editar as configurações.';
                 const adminRepairBlocked = busy;
                 const counts = task.counts;
                 const leadProgress = task.lead_progress || {total: task.lead_count || 0, remaining: null, completed: null};
@@ -561,14 +576,14 @@
                     <details class="gc-task-disclosure" data-detail="task-${task.id}">
                     <summary class="gc-task-row">
                         <span class="gc-row-name"><span class="gc-task-id">#${task.id} · ${task.groups.length} grupos</span><h3>${esc(task.name)}</h3></span>
-                        <span class="gc-badge ${esc(task.execution_state === 'reconciling' ? 'warming' : task.status)}">${esc(task.execution_state === 'reconciling' ? 'Verificando resultados' : labels[task.status] || task.status)}</span>
+                        <span class="gc-badge ${esc(draining || task.execution_state === 'reconciling' ? 'warming' : task.status)}">${esc(stateLabel)}</span>
                         <span class="gc-row-progress"><span>${dailyAdded.toLocaleString('pt-BR')} / ${dailyGoal.toLocaleString('pt-BR')} <small>neste ciclo · ${percent(dailyAdded, dailyGoal)}%</small></span><progress max="${Math.max(1, dailyGoal)}" value="${Math.min(dailyAdded, dailyGoal)}" aria-label="Meta do ciclo de ${esc(task.name)}"></progress></span>
 
                         <span class="gc-row-indicator" title="${sessionWaits.length} sessões em espera${task.error ? ' · Tarefa com erro' : ''}">${task.error ? 'Erro' : sessionWaits.length ? '⚠ ' + sessionWaits.length : ''}</span>
                         <span class="gc-row-toggle" aria-hidden="true">→</span>
                     </summary>
                     <div class="gc-task-body">
-                    <div class="gc-task-actionbar"><div class="gc-task-actions">${task.status === 'running' ? `<button class="btn btn-warning" data-action="pause" data-id="${task.id}">Pausar tarefa</button>` : `<button class="btn btn-primary" data-action="start" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>Iniciar tarefa</button>`}<button type="button" class="btn gc-edit-task" data-action="edit" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''} title="${busy ? 'Pause a tarefa e aguarde a operação atual terminar para editar' : 'Editar nome, sessões, metas e contatos'}">Editar tarefa</button><button type="button" class="btn" data-action="copy-links" data-id="${task.id}" ${task.groups.some(group => groupShareLink(group)) ? '' : 'disabled'}>Copiar links</button></div>${busy ? '<small>Pause para editar as configurações.</small>' : ''}</div>
+                    <div class="gc-task-actionbar"><div class="gc-task-actions">${task.status === 'running' ? `<button class="btn btn-warning" data-action="pause" data-id="${task.id}">Pausar tarefa</button>` : `<button class="btn btn-primary" data-action="start" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>${draining ? 'Pausando…' : 'Iniciar tarefa'}</button>`}<button type="button" class="btn gc-edit-task" data-action="edit" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''} title="${busy ? editHint : 'Editar nome, sessões, metas e contatos'}">Editar tarefa</button><button type="button" class="btn" data-action="copy-links" data-id="${task.id}" ${task.groups.some(group => groupShareLink(group)) ? '' : 'disabled'}>Copiar links</button></div>${busy ? `<small>${editHint}</small>` : ''}</div>
                     <div class="gc-operation-summary">
                         <div class="gc-remaining"><span>Contatos restantes</span><strong data-lead-remaining="${task.id}">${leadProgress.remaining == null ? '—' : leadProgress.remaining.toLocaleString('pt-BR')}</strong><small><b data-lead-completed="${task.id}">${leadProgress.completed == null ? '—' : leadProgress.completed.toLocaleString('pt-BR')}</b> concluídos de <b data-lead-total="${task.id}">${leadProgress.total.toLocaleString('pt-BR')}</b> contatos</small><small>${task.settings.dedup === 'group' ? 'Baixa após confirmar em todos os grupos.' : 'Baixa a cada adição confirmada.'}</small></div>
                         <div class="gc-current-destination"><span>Próximo grupo</span><strong>${focus ? esc(focus.title) : dailyGoal > 0 && dailyAdded >= dailyGoal ? 'Meta do ciclo concluída' : 'Distribuição entre grupos'}</strong><small>${task.settings.sessions.length} sessões · ${(task.active_sessions || []).length} em andamento${sessionWaits.length ? ` · ${sessionWaits.length} em espera` : ''}</small><small>Intervalo de ${task.settings.delay_min ?? task.settings.delay ?? 60} a ${task.settings.delay_max ?? task.settings.delay ?? 60}s por sessão</small></div>
@@ -1076,10 +1091,14 @@
             logFilters.set(id, filter);
             updateLogs(id);
         });
-        setInterval(updateClocks, 1000);
-        startLogStream();
+        setInterval(() => {
+            if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden) updateClocks();
+        }, 1000);
+        syncLogStream();
+        document.addEventListener('visibilitychange', syncLogStream);
+        document.querySelectorAll('.tab-btn').forEach(button => button.addEventListener('click', syncLogStream));
         window.addEventListener('pagehide', () => { logStream?.close(); logStream = null; });
-        window.addEventListener('pageshow', startLogStream);
+        window.addEventListener('pageshow', syncLogStream);
         el('campaign-refresh').addEventListener('click', async () => {
             await Promise.all([load(), loadSessions().catch(error => notice(error.message, true))]);
         });
