@@ -24,7 +24,14 @@
     let groupActionSubmitting = false;
     const adminRepairs = new Set();
     let logStream = null;
+    let streamTaskId = null;
+    let streamOpenedAt = 0;
+    let lastStreamSignal = 0;
+    let lastActivitySync = 0;
+    const activityPolls = new Set();
     let streamState = 'connecting';
+    const streamLabels = {live:'Ao vivo', connecting:'Conectando…', reconnecting:'Reconectando…', polling:'Atualizando por consulta'};
+    const activityCursors = new Map();
     const liveEvents = new Map();
     const sessionLabels = new Map();
     const taskLogCounts = new Map();
@@ -34,6 +41,7 @@
     function rememberEvents(id, events, clearedThrough = 0) {
         const cutoff = Math.max(logCutoffs.get(id) || 0, clearedThrough, ...events.map(event => event.logs_cleared_through || 0));
         logCutoffs.set(id, cutoff);
+        activityCursors.set(id, Math.max(activityCursors.get(id) || 0, cutoff, ...events.map(event => event.id)));
         const merged = new Map((liveEvents.get(id) || []).map(event => [event.id, event]));
         for (const event of events) {
             if (!oldExecutorSummary.test(event.message)) merged.set(event.id, event);
@@ -49,43 +57,116 @@
         const next = list.querySelector('.gc-log-list');
         if (next) next.scrollTop = scroll;
         history.querySelector('.gc-log-count').textContent = (liveEvents.get(id) || []).length;
+        updateActivitySync();
+    }
+    function activityTime(ms) {
+        return new Date(ms).toLocaleTimeString('pt-BR', {timeZone:'America/Sao_Paulo'});
+    }
+    function updateActivitySync() {
+        const id = selectedTaskId;
+        const node = el('campaign-list').querySelector(`[data-detail="events-${id}"] .gc-activity-sync`);
+        if (!node) return;
+        const latest = liveEvents.get(id)?.[0];
+        const event = latest ? `Último evento às ${activityTime(latest.created * 1000)}` : 'Nenhum evento registrado';
+        const sync = lastActivitySync && streamTaskId === id ? `Conexão verificada às ${activityTime(lastActivitySync)}` : 'Conexão ainda não verificada';
+        node.textContent = `${event} · ${sync}`;
     }
     function updateStreamState(state) {
         streamState = state;
         document.querySelectorAll('.gc-live-state').forEach(node => {
             node.dataset.state = state;
-            node.textContent = state === 'live' ? 'Ao vivo' : state === 'connecting' ? 'Conectando…' : 'Reconectando…';
+            node.textContent = streamLabels[state];
         });
+        updateActivitySync();
     }
-    function startLogStream() {
-        if (logStream) return;
-        logStream = new EventSource('/api/group-campaigns/events/stream?tail=1');
-        logStream.onopen = () => updateStreamState('live');
-        logStream.onerror = () => updateStreamState('reconnecting');
-        logStream.onmessage = message => {
-            const rows = JSON.parse(message.data);
-            const ids = new Set(rows.map(row => row.campaign_id));
-            for (const row of rows) {
-                if (row.task_counts) taskLogCounts.set(row.campaign_id, row.task_counts);
-                if (row.lead_progress) {
-                    for (const field of ['remaining', 'completed', 'total']) document.querySelectorAll(`[data-lead-${field}="${row.campaign_id}"]`).forEach(node => node.textContent = Number(row.lead_progress[field]).toLocaleString('pt-BR'));
-                }
-                if (row.task_counts) document.querySelectorAll(`[data-task-count="${row.campaign_id}"]`).forEach(node => node.textContent = Number(row.task_counts[node.dataset.countKey] || 0).toLocaleString('pt-BR'));
+    function applyActivity(id, rows) {
+        if (!rows.length) return;
+        for (const row of rows) {
+            if (row.task_counts) {
+                taskLogCounts.set(id, row.task_counts);
+                document.querySelectorAll(`[data-task-count="${id}"]`).forEach(node => node.textContent = Number(row.task_counts[node.dataset.countKey] || 0).toLocaleString('pt-BR'));
             }
-            for (const id of ids) {
-                rememberEvents(id, rows.filter(row => row.campaign_id === id));
-                updateLogs(id);
+            if (row.lead_progress) {
+                for (const field of ['remaining', 'completed', 'total']) document.querySelectorAll(`[data-lead-${field}="${id}"]`).forEach(node => node.textContent = Number(row.lead_progress[field]).toLocaleString('pt-BR'));
+            }
+        }
+        rememberEvents(id, rows);
+        updateLogs(id);
+    }
+    function startLogStream(id) {
+        if (logStream) logStream.close();
+        if (streamTaskId !== id) lastActivitySync = 0;
+        streamTaskId = id;
+        streamOpenedAt = Date.now();
+        lastStreamSignal = 0;
+        const stream = new EventSource(`/api/group-campaigns/events/stream?task=${id}&after=${activityCursors.get(id) || 0}`);
+        logStream = stream;
+        const onSignal = () => {
+            if (logStream !== stream) return;
+            lastActivitySync = lastStreamSignal = Date.now();
+            updateStreamState('live');
+        };
+        stream.addEventListener('heartbeat', onSignal);
+        stream.onerror = () => {
+            if (logStream === stream) {
+                lastStreamSignal = 0;
+                updateStreamState('reconnecting');
             }
         };
+        stream.onmessage = message => {
+            if (logStream !== stream) return;
+            const rows = JSON.parse(message.data).filter(row => row.campaign_id === id);
+            applyActivity(id, rows);
+            onSignal();
+        };
+    }
+
+    async function checkLogStream() {
+        const id = streamTaskId;
+        if (!logStream || id === null || document.hidden) return;
+        const now = Date.now();
+        if (lastStreamSignal && now - lastStreamSignal < 12000) return;
+        if (now - streamOpenedAt >= 12000) {
+            updateStreamState('reconnecting');
+            startLogStream(id);
+        } else if (streamState === 'connecting') {
+            return;
+        }
+        if (activityPolls.has(id)) return;
+        activityPolls.add(id);
+        try {
+            const result = await api(`/${id}/events?after=${activityCursors.get(id) || 0}`);
+            if (streamTaskId !== id) return;
+            lastActivitySync = Date.now();
+            if (!lastStreamSignal) {
+                applyActivity(id, result.events);
+                updateStreamState('polling');
+            } else {
+                // A recovered stream can carry duplicates or fresher counters.
+                // Keep the history but leave its counters to that stream.
+                const cursor = activityCursors.get(id) || 0;
+                applyActivity(id, result.events.filter(row => row.id > cursor));
+            }
+        } catch (error) {
+            if (streamTaskId === id && !lastStreamSignal) updateStreamState('reconnecting');
+        } finally {
+            activityPolls.delete(id);
+        }
     }
 
     function syncLogStream() {
         const selected = snapshot?.campaigns.find(task => task.id === selectedTaskId);
-        if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden && selected && !selected.summary_only) {
-            startLogStream();
+        const history = selected && el('campaign-list').querySelector(`[data-detail="events-${selected.id}"]`);
+        if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden && history && !selected.summary_only) {
+            if (!logStream || streamTaskId !== selected.id) {
+                updateStreamState('connecting');
+                startLogStream(selected.id);
+            }
         } else if (logStream) {
             logStream.close();
             logStream = null;
+            streamTaskId = null;
+            lastActivitySync = 0;
             updateStreamState('connecting');
         }
     }
@@ -595,7 +676,7 @@
                     ${task.execution_reason ? `<div class="gc-alert gc-execution-notice" role="status"><strong>Verificando resultados anteriores</strong><p>${esc(task.execution_reason)}</p></div>` : ''}
                     <nav class="gc-task-panel-nav" role="tablist" aria-label="Seções da tarefa">${[['activity','Atividade'],['groups','Grupos de destino'],['settings','Contatos e configurações']].map(([name,label]) => `<button type="button" role="tab" id="task-${task.id}-${name}-tab" data-task-panel="${name}" aria-controls="task-${task.id}-${name}" aria-selected="${name === (taskPanels.get(task.id) || 'activity')}">${label}</button>`).join('')}</nav>
                     ${task.error ? `<p class="gc-alert" role="alert">${esc(task.error)}</p>` : ''}
-                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamState === 'live' ? 'Ao vivo' : 'Conectando…'}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Adições confirmadas'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id), counts)}</div></details>
+                    <details class="gc-history" data-detail="events-${task.id}"><summary><span>Atividade da tarefa</span><span class="gc-live-state" data-state="${streamState}">${streamLabels[streamState]}</span><span class="gc-badge gc-log-count">${(liveEvents.get(task.id) || []).length}</span></summary><div class="gc-log-toolbar"><input type="search" data-log-search="${task.id}" placeholder="Buscar conta, grupo ou contato…" aria-label="Buscar na atividade" value="${esc(logFilters.get(task.id)?.query || '')}"><select data-log-tone="${task.id}" aria-label="Filtrar atividade">${[['','Tudo'],['info','Etapas'],['success','Adições confirmadas'],['warning','Atenção'],['waiting','Aguardando']].map(([value,label]) => `<option value="${value}" ${logFilters.get(task.id)?.tone === value ? 'selected' : ''}>${label}</option>`).join('')}</select><button type="button" class="btn gc-clear-logs" data-action="clear-logs" data-id="${task.id}" title="Limpar apenas os registros exibidos. Novas atividades continuam ao vivo.">Limpar</button></div><small class="gc-activity-sync"></small><div class="gc-live-content">${renderHistory(liveEvents.get(task.id), logFilters.get(task.id), counts)}</div></details>
                     <details class="gc-controls" data-detail="controls-${task.id}"><summary>Contatos e configurações <span>${task.lead_count || 0} contatos · delay ${task.settings.delay_min ?? task.settings.delay ?? 60}–${task.settings.delay_max ?? task.settings.delay ?? 60}s</span></summary><div class="gc-controls-body">
                     <div class="gc-secondary-actions">                    <button class="btn btn-danger" data-action="delete" data-id="${task.id}" ${busy ? 'disabled' : ''}>Excluir tarefa</button></div>
                     <p class="info">${task.lead_source || task.lead_count ? `Arquivo desta tarefa: <strong>${esc(task.lead_source?.filename || 'Base de leads salva')}</strong> · ${task.active_lead_count ?? task.lead_count} contatos ativos · ${task.excluded_lead_count || 0} removidos da base ativa por referência inválida ou conta desativada` : 'Esta tarefa está sem arquivo próprio. Importe os contatos para habilitar as adições; a lista compartilhada antiga não será usada.'}</p>
@@ -641,6 +722,7 @@
             el('campaign-list').querySelectorAll('details[data-detail]').forEach(detail => detail.open = openDetails.has(detail.dataset.detail));
             applyTaskView();
             syncLogStream();
+            updateActivitySync();
             el('campaign-list').querySelectorAll('.gc-history').forEach(history => {
                 const list = history.querySelector('.gc-log-list');
                 if (list) list.scrollTop = logScroll.get(history.dataset.detail) || 0;
@@ -1099,9 +1181,10 @@
             if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden) updateClocks();
         }, 1000);
         syncLogStream();
+        setInterval(checkLogStream, 4000);
         document.addEventListener('visibilitychange', syncLogStream);
         document.querySelectorAll('.tab-btn').forEach(button => button.addEventListener('click', syncLogStream));
-        window.addEventListener('pagehide', () => { logStream?.close(); logStream = null; });
+        window.addEventListener('pagehide', () => { logStream?.close(); logStream = null; streamTaskId = null; lastActivitySync = 0; });
         window.addEventListener('pageshow', syncLogStream);
         el('campaign-refresh').addEventListener('click', async () => {
             await Promise.all([load(), loadSessions().catch(error => notice(error.message, true))]);

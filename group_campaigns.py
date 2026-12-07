@@ -3839,12 +3839,34 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 return jsonify(success=False, error=str(error)), 400
         return login_required(wrapped)
 
+    def activity_batch(store, cursor, task_id=None):
+        with store.db() as conn:
+            scope = ' AND e.campaign_id=?' if task_id is not None else ''
+            params = (cursor, task_id) if task_id is not None else (cursor,)
+            rows = store.present_events(conn, conn.execute(
+                'SELECT e.id,e.campaign_id,e.message,e.created,COALESCE(c.through_id,0) AS logs_cleared_through '
+                'FROM events e LEFT JOIN log_clears c ON c.campaign_id=e.campaign_id '
+                'WHERE e.id>?' + scope + ' ORDER BY e.id LIMIT 500', params))
+            latest = {row['campaign_id']: row for row in rows}
+            for campaign, row in latest.items():
+                row['task_counts'] = store._delivery_counts(conn, campaign)
+                row['lead_progress'] = store._lead_progress(conn, campaign)
+            return rows
+
+    @app.route('/api/group-campaigns/<int:cid>/events')
+    @endpoint
+    def campaign_activity_api(cid):
+        store = store_for(session['username'])
+        cursor = max(0, request.args.get('after', 0, type=int))
+        return jsonify(success=True, events=activity_batch(store, cursor, cid))
+
     @app.route('/api/group-campaigns/events/stream')
     @endpoint
     def campaign_event_stream():
         from flask import Response
         store = store_for(session['username'])
         trace_id = getattr(g, 'diagnostic_id', None)
+        task_id = request.args.get('task', type=int)
         after = request.headers.get('Last-Event-ID') or request.args.get('after')
         if after is None and request.args.get('tail') == '1':
             with store.db() as conn:
@@ -3854,19 +3876,12 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         def stream_rows():
             nonlocal cursor
             while True:
-                with store.db() as conn:
-                    rows = [dict(row) for row in conn.execute(
-                        'SELECT e.id,e.campaign_id,e.message,e.created,COALESCE(c.through_id,0) AS logs_cleared_through FROM events e LEFT JOIN log_clears c ON c.campaign_id=e.campaign_id WHERE e.id>? ORDER BY e.id LIMIT 500', (cursor,))]
-                    rows = store.present_events(conn, rows)
-                    latest = {row['campaign_id']: row for row in rows}
-                    for campaign, row in latest.items():
-                        row['task_counts'] = store._delivery_counts(conn, campaign)
-                        row['lead_progress'] = store._lead_progress(conn, campaign)
+                rows = activity_batch(store, cursor, task_id)
                 if rows:
                     cursor = rows[-1]['id']
                     yield f'id: {cursor}\ndata: {json.dumps(rows, ensure_ascii=False)}\n\n'
                 else:
-                    yield ': heartbeat\n\n'
+                    yield 'event: heartbeat\ndata: {}\n\n'
                 time.sleep(3)
 
         def generate():

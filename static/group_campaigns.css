@@ -179,6 +179,7 @@ body[data-design="studio"] #comingSoon .gc-group.gc-focused {border-color:#34d39
 #comingSoon .gc-live-state {display:inline-flex;align-items:center;gap:6px;margin-left:auto;color:#fbbf24;font-size:11px;}
 #comingSoon .gc-live-state::before {content:'';width:6px;height:6px;border-radius:50%;background:currentColor;}
 #comingSoon .gc-live-state[data-state="live"] {color:#34d399;}
+#comingSoon .gc-activity-sync {display:block;margin:0 0 8px;color:#94a3b8;font-size:11px;font-variant-numeric:tabular-nums;}
 #comingSoon .gc-log-toolbar {display:flex;gap:10px;padding:12px;background:var(--studio-raised,#202024);border:1px solid var(--studio-line,#303036);border-radius:10px;}
 #comingSoon .gc-log-toolbar input {flex:1;min-width:0;}
 #comingSoon .gc-log-toolbar :is(input,select) {padding:9px 12px;border:1px solid var(--studio-line,#303036);border-radius:7px;background:var(--studio-panel,#18181b);color:var(--studio-text,#f2f2f4);font:inherit;font-size:12px;}

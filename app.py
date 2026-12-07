@@ -762,7 +762,7 @@ def init_user_managers():
 def before_request():
     """Inicializa managers antes de cada request autenticado"""
     if request.method == 'GET' and request.endpoint in {
-        'campaigns_api', 'campaign_session_options', 'campaign_dashboard_summary', 'campaign_event_stream',
+        'campaigns_api', 'campaign_session_options', 'campaign_dashboard_summary', 'campaign_event_stream', 'campaign_activity_api',
     }:
         return
     if 'username' in session and request.endpoint not in ['login_page', 'login', 'register', 'static']:

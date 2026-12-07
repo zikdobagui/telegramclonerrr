@@ -2943,6 +2943,27 @@ class CampaignApiTests(unittest.TestCase):
         finally:
             response.close()
 
+    def test_task_activity_fallback_and_heartbeat_use_selected_task_cursor(self):
+        self.assertEqual(self.client.get('/api/group-campaigns/1/events').status_code, 401)
+        self.login('alice')
+        self.client.get('/api/group-campaigns?view=compact')
+        store = CampaignStore(str(Path(self.temp.name) / 'alice'))
+        selected = store.create({'name': 'Selected'}, ['one.session'])
+        other = store.create({'name': 'Other'}, ['one.session'])
+        store.event(selected, 'Already shown')
+        with store.db() as conn:
+            cursor = conn.execute('SELECT max(id) FROM events').fetchone()[0]
+        store.event(other, 'Other task event')
+        path = f'/api/group-campaigns/events/stream?task={selected}&after={cursor}'
+        stream = self.client.get(path, buffered=False)
+        try:
+            self.assertIn('event: heartbeat', next(iter(stream.response)).decode())
+        finally:
+            stream.close()
+        store.event(selected, 'New event after reconnect')
+        result = self.client.get(f'/api/group-campaigns/{selected}/events?after={cursor}')
+        self.assertEqual([row['message'] for row in result.json['events']], ['New event after reconnect'])
+
     def test_task_and_leads_are_saved_together_for_two_tasks(self):
         self.login('alice')
         ids = []
