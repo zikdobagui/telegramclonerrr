@@ -397,6 +397,31 @@ class InviteResultTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any('aguardando liberação do Telegram' in event['message'] for event in events))
             self.assertFalse(any('coleta da origem não concluída' in event['message'] for event in events))
 
+    async def test_removed_source_collector_is_replaced_without_sharing_references(self):
+        source = 'https://t.me/source'
+        with tempfile.TemporaryDirectory() as directory:
+            store = CampaignStore(directory)
+            cid = store.create({'name': 'Coleta', 'count': 1}, ['new'])
+            store.state(cid, 'running')
+            store.import_leads('leads.json', json.dumps([{'id': 123, 'source_group_link': source}]).encode(), cid=cid)
+            store.register_source_collector(cid, source, 'old')
+            store.save_source_scan_progress(cid, source, 'old', {'offset': 200})
+            store.update_lead_access_hash(cid, 'old', 123, 789)
+            gateway = TelegramCampaignGateway({}, {'old': {}, 'new': {}}, ())
+            gateway.client = AsyncMock(return_value=object())
+            gateway.resolve_lead = AsyncMock()
+            self.assertFalse(await gateway.prepare_sources(store, cid, ['new']))
+            gateway.client.assert_not_awaited()
+            self.assertEqual(store.get_source_collector(cid, source), 'old')
+
+            gateway.sessions.pop('old')
+            self.assertTrue(await gateway.prepare_sources(store, cid, ['new']))
+            gateway.client.assert_awaited_once_with('new')
+            self.assertEqual(store.get_source_collector(cid, source), 'new')
+            self.assertEqual(store.source_scan_progress(cid, source, 'old')['offset'], 200)
+            self.assertEqual(store.lookup_lead_access_hash(cid, 'old', 123), '789')
+            self.assertIsNone(store.lookup_lead_access_hash(cid, 'new', 123))
+
     async def test_source_access_error_is_not_rewrapped_as_a_hash_error(self):
         from group_campaigns import LeadReferenceInvalidError
         gateway = TelegramCampaignGateway({}, {}, ())

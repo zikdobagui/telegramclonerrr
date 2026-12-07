@@ -70,7 +70,7 @@
                 if (row.lead_progress) {
                     for (const field of ['remaining', 'completed', 'total']) document.querySelectorAll(`[data-lead-${field}="${row.campaign_id}"]`).forEach(node => node.textContent = Number(row.lead_progress[field]).toLocaleString('pt-BR'));
                 }
-                if (row.task_counts) document.querySelectorAll(`[data-task-count="${row.campaign_id}"]`).forEach(node => node.textContent = Number(node.dataset.countKey === 'pending' ? (row.task_counts.unknown || 0) + (row.task_counts.sending || 0) : row.task_counts[node.dataset.countKey] || 0).toLocaleString('pt-BR'));
+                if (row.task_counts) document.querySelectorAll(`[data-task-count="${row.campaign_id}"]`).forEach(node => node.textContent = Number(row.task_counts[node.dataset.countKey] || 0).toLocaleString('pt-BR'));
             }
             for (const id of ids) {
                 rememberEvents(id, rows.filter(row => row.campaign_id === id));
@@ -283,6 +283,8 @@
             title = 'Solicitando adição ao grupo'; note = 'A adição será contabilizada após a confirmação.'; tone = 'waiting';
         } else if (/coleta da origem aguardando liberação|coleta da origem aguardando a liberação/i.test(raw)) {
             title = 'Coleta aguardando o Telegram'; note = 'O progresso foi salvo. A coleta continua quando o prazo de espera terminar.'; tone = 'waiting';
+        } else if (/coleta da origem foi atribuída à sessão/i.test(raw)) {
+            title = 'Conta de coleta atualizada'; note = 'A nova conta consulta a origem com suas próprias referências.'; tone = 'info';
         } else if (/coleta da origem em andamento/i.test(raw)) {
             title = 'Atualizando os contatos da origem';
             const progress = raw.match(/(\d+) membros (?:processados|já processados)/i);
@@ -548,7 +550,7 @@
             const totals = data.campaigns.reduce((sum, task) => ({
                 running: sum.running + Number(task.status === 'running'),
                 added: sum.added + (task.counts.added || 0),
-                pending: sum.pending + (task.counts.unknown || 0) + (task.counts.sending || 0)
+                pending: sum.pending + (task.counts.unknown || 0)
             }), {running: 0, added: 0, pending: 0});
             if (overview) overview.innerHTML = `<div><span>Tarefas</span><strong>${data.campaigns.length}</strong><small>no seu painel</small></div><div><span>Em execução</span><strong>${totals.running}</strong><small>tarefas ativas</small></div><div><span>Adições confirmadas</span><strong>${totals.added.toLocaleString('pt-BR')}</strong><small>histórico das tarefas</small></div><div><span>Sem confirmação</span><strong>${totals.pending.toLocaleString('pt-BR')}</strong><small>resultados a verificar</small></div>`;
             // Preserve forms while the user is editing a group.
@@ -587,7 +589,7 @@
                     <div class="gc-operation-summary">
                         <div class="gc-remaining"><span>Contatos restantes</span><strong data-lead-remaining="${task.id}">${leadProgress.remaining == null ? '—' : leadProgress.remaining.toLocaleString('pt-BR')}</strong><small><b data-lead-completed="${task.id}">${leadProgress.completed == null ? '—' : leadProgress.completed.toLocaleString('pt-BR')}</b> concluídos de <b data-lead-total="${task.id}">${leadProgress.total.toLocaleString('pt-BR')}</b> contatos</small><small>${task.settings.dedup === 'group' ? 'Baixa após confirmar em todos os grupos.' : 'Baixa a cada adição confirmada.'}</small></div>
                         <div class="gc-current-destination"><span>Próximo grupo</span><strong>${focus ? esc(focus.title) : dailyGoal > 0 && dailyAdded >= dailyGoal ? 'Meta do ciclo concluída' : 'Distribuição entre grupos'}</strong><small>${task.settings.sessions.length} sessões · ${(task.active_sessions || []).length} em andamento${sessionWaits.length ? ` · ${sessionWaits.length} em espera` : ''}</small><small>Intervalo de ${task.settings.delay_min ?? task.settings.delay ?? 60} a ${task.settings.delay_max ?? task.settings.delay ?? 60}s por sessão</small></div>
-                        <div class="gc-result-totals"><div><span>Adições confirmadas</span><strong data-task-count="${task.id}" data-count-key="added">${counts.added || 0}</strong></div><div><span>Não adicionados</span><strong data-task-count="${task.id}" data-count-key="failed">${counts.failed || 0}</strong></div><div><span>Sem confirmação</span><strong data-task-count="${task.id}" data-count-key="pending">${(counts.unknown || 0) + (counts.sending || 0)}</strong></div><div><span>Duplicados</span><strong data-task-count="${task.id}" data-count-key="skipped">${counts.skipped || 0}</strong></div></div>
+                        <div class="gc-result-totals"><div><span>Adições confirmadas</span><strong data-task-count="${task.id}" data-count-key="added">${counts.added || 0}</strong></div><div><span>Não adicionados</span><strong data-task-count="${task.id}" data-count-key="failed">${counts.failed || 0}</strong></div><div><span>Sem confirmação</span><strong data-task-count="${task.id}" data-count-key="unknown">${counts.unknown || 0}</strong></div><div><span>Em processamento</span><strong data-task-count="${task.id}" data-count-key="sending">${counts.sending || 0}</strong></div><div><span>Duplicados</span><strong data-task-count="${task.id}" data-count-key="skipped">${counts.skipped || 0}</strong></div></div>
                     </div>
                     ${sessionWaits.length ? spamAlert : ''}
                     ${task.execution_reason ? `<div class="gc-alert gc-execution-notice" role="status"><strong>Verificando resultados anteriores</strong><p>${esc(task.execution_reason)}</p></div>` : ''}

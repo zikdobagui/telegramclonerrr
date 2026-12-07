@@ -1543,6 +1543,15 @@ class CampaignStore:
             conn.execute('DELETE FROM campaign_source_collectors WHERE campaign_id=? AND source_link=? AND session_name=?',
                          (cid, source_link, session_name))
 
+    def replace_source_collector(self, cid, source_link, previous_name, next_name):
+        """Transfer the collector without touching either account's saved references."""
+        with self.db() as conn:
+            return bool(conn.execute(
+                """UPDATE campaign_source_collectors SET session_name=?, updated=?
+                   WHERE campaign_id=? AND source_link=? AND session_name=?""",
+                (next_name, time.time(), cid, source_link, previous_name),
+            ).rowcount)
+
     def lookup_lead_access_hash(self, cid, session_name, telegram_id):
         with self.db() as conn:
             alias = conn.execute('SELECT lead_id FROM aliases WHERE alias=?', (f'id:{int(telegram_id)}',)).fetchone()
@@ -2288,20 +2297,20 @@ class TelegramCampaignGateway:
             if store.get(cid)['status'] != 'running':
                 return False
             owner = store.get_source_collector(cid, source)
-            state = self.source_scan_state.get((source, owner or names[0]))
-            if state and state.get('complete'):
-                continue
-            if owner and owner not in names:
-                store.event_recent(cid, f'Coleta da origem aguardando a sessão {owner}. Outras contas disponíveis continuam usando suas próprias referências.', seconds=60)
+            data_dir = os.path.dirname(store.path)
+            stale_owner = owner if owner and owner not in names and owner not in self.sessions else None
+            if owner and not stale_owner and (owner not in names or session_wait_until(data_dir, owner)):
+                store.event_recent(cid, f'Coleta da origem aguardando a liberação da sessão {owner}. O progresso dessa conta permanece salvo.', seconds=300)
                 ready = False
                 continue
-            name = owner or names[0]
-            if source in self.blocked_sources_for(name):
+            candidates = [owner] if owner and not stale_owner else names
+            name = next((candidate for candidate in candidates if source not in self.blocked_sources_for(candidate)
+                         and not session_wait_until(data_dir, candidate)), None)
+            if name is None:
                 ready = False
                 continue
-            if session_wait_until(os.path.dirname(store.path), name):
-                store.event_recent(cid, f'Coleta da origem aguardando a liberação da sessão {name} pelo Telegram. O progresso salvo será retomado sem reiniciar a lista.', seconds=300)
-                ready = False
+            state = self.source_scan_state.get((source, name))
+            if state and state.get('complete') and not stale_owner:
                 continue
             if prepared:
                 ready = False
@@ -2316,6 +2325,13 @@ class TelegramCampaignGateway:
                 continue
             try:
                 client = await self.client(name)
+                if stale_owner:
+                    if not store.replace_source_collector(cid, source, stale_owner, name):
+                        ready = False
+                        continue
+                    store.event_recent(cid, f'A sessão {stale_owner} saiu do conjunto de contas disponíveis da tarefa. A coleta da origem foi atribuída à sessão {name}, que usará as próprias referências.', seconds=300)
+                    if state and state.get('complete'):
+                        continue
                 await self.resolve_lead(client, name, {**payload, '_collect_source_only': True})
             except Exception as error:
                 # The sample may be absent while the remaining imported members
