@@ -287,8 +287,14 @@ class MemberAdder:
                     print(f'📥 Entrando no grupo de origem para atualizar dados...')
                     try:
                         print(f'🟢 [_ADD_ASYNC] Tentando get_entity...')
-                        source_entity = await client.get_entity(source_group)
+                        source_entity = await asyncio.wait_for(
+                            client.get_entity(source_group),
+                            timeout=15
+                        )
                         print(f'🟢 [_ADD_ASYNC] get_entity OK!')
+                    except asyncio.TimeoutError:
+                        print(f'⏱️ Timeout ao buscar grupo de origem')
+                        source_entity = None
                     except Exception as get_error:
                         print(f'🟢 [_ADD_ASYNC] get_entity falhou: {get_error}, tentando entrar...')
                         # Tenta entrar
@@ -297,39 +303,58 @@ class MemberAdder:
                             from telethon.tl.functions.messages import ImportChatInviteRequest
                             invite_hash = clean_link.split('/')[-1].replace('+', '')
                             print(f'🟢 [_ADD_ASYNC] Entrando via ImportChatInviteRequest...')
-                            await client(ImportChatInviteRequest(invite_hash))
+                            await asyncio.wait_for(
+                                client(ImportChatInviteRequest(invite_hash)),
+                                timeout=20
+                            )
                         else:
                             from telethon.tl.functions.channels import JoinChannelRequest
                             print(f'🟢 [_ADD_ASYNC] Entrando via JoinChannelRequest...')
-                            await client(JoinChannelRequest(clean_link))
+                            await asyncio.wait_for(
+                                client(JoinChannelRequest(clean_link)),
+                                timeout=20
+                            )
                         print(f'🟢 [_ADD_ASYNC] Tentando get_entity novamente...')
-                        source_entity = await client.get_entity(source_group)
+                        source_entity = await asyncio.wait_for(
+                            client.get_entity(source_group),
+                            timeout=15
+                        )
                         print(f'🟢 [_ADD_ASYNC] get_entity OK após entrar!')
                     
-                    print(f'✅ Entrou no grupo de origem: {source_entity.title}')
+                    if source_entity:
+                        print(f'✅ Entrou no grupo de origem: {source_entity.title}')
+                        if socketio:
+                            emit_log(f'✅ Entrou no grupo de origem: {source_entity.title}', 'success', socketio)
+                        
+                        # Atualiza access_hash dos membros pendentes
+                        print('🔄 Atualizando dados dos membros...')
+                        if socketio:
+                            emit_log(f'🔄 Atualizando dados dos membros...', 'info', socketio)
+                        
+                        to_add = pending[:members_per_session]
+                        
+                        print(f'🟢 [_ADD_ASYNC] Atualizando access_hash de {len(to_add)} membros...')
+                        for idx, member in enumerate(to_add):
+                            try:
+                                user = await asyncio.wait_for(
+                                    client.get_entity(member['id']),
+                                    timeout=10
+                                )
+                                member['access_hash'] = user.access_hash
+                                if idx % 5 == 0:
+                                    print(f'🟢 [_ADD_ASYNC] Atualizado {idx+1}/{len(to_add)}...')
+                            except asyncio.TimeoutError:
+                                print(f'⏱️ Timeout ao atualizar membro {idx+1}')
+                            except:
+                                pass
+                        print(f'🟢 [_ADD_ASYNC] Atualização de access_hash completa!')
+                        if socketio:
+                            emit_log(f'✅ Dados atualizados', 'success', socketio)
+                    
+                except asyncio.TimeoutError:
+                    print(f'⏱️ Timeout ao processar grupo de origem')
                     if socketio:
-                        emit_log(f'✅ Entrou no grupo de origem: {source_entity.title}', 'success', socketio)
-                    
-                    # Atualiza access_hash dos membros pendentes
-                    print('🔄 Atualizando dados dos membros...')
-                    if socketio:
-                        emit_log(f'🔄 Atualizando dados dos membros...', 'info', socketio)
-                    
-                    to_add = pending[:members_per_session]
-                    
-                    print(f'🟢 [_ADD_ASYNC] Atualizando access_hash de {len(to_add)} membros...')
-                    for idx, member in enumerate(to_add):
-                        try:
-                            user = await client.get_entity(member['id'])
-                            member['access_hash'] = user.access_hash
-                            if idx % 5 == 0:
-                                print(f'🟢 [_ADD_ASYNC] Atualizado {idx+1}/{len(to_add)}...')
-                        except:
-                            pass
-                    print(f'🟢 [_ADD_ASYNC] Atualização de access_hash completa!')
-                    if socketio:
-                        emit_log(f'✅ Dados atualizados', 'success', socketio)
-                    
+                        emit_log(f'⚠️ Timeout ao acessar grupo de origem', 'warning', socketio)
                 except Exception as e:
                     print(f'⚠️  Não foi possível entrar no grupo de origem: {e}')
                     if socketio:
@@ -347,19 +372,33 @@ class MemberAdder:
             
             try:
                 print(f'🟢 [_ADD_ASYNC] Tentando get_entity do grupo destino...')
-                target = await client.get_entity(target_group)
+                target = await asyncio.wait_for(
+                    client.get_entity(target_group),
+                    timeout=15
+                )
                 print(f'🟢 [_ADD_ASYNC] get_entity OK: {target.title}')
                 
                 # Verifica se realmente está no grupo
                 try:
                     print(f'🟢 [_ADD_ASYNC] Verificando permissões...')
-                    await client.get_permissions(target, 'me')
+                    await asyncio.wait_for(
+                        client.get_permissions(target, 'me'),
+                        timeout=10
+                    )
                     is_member = True
                     print(f'✅ Já está no grupo destino: {target.title}')
+                except asyncio.TimeoutError:
+                    is_member = False
+                    print(f'⏱️ Timeout ao verificar permissões, tentará entrar...')
                 except:
                     is_member = False
                     print(f'⚠️  Não está no grupo destino: {target.title}')
                     
+            except asyncio.TimeoutError:
+                print(f'⏱️ Timeout ao buscar grupo destino')
+                if socketio:
+                    emit_log(f'❌ Timeout ao acessar grupo destino', 'error', socketio)
+                return 0
             except Exception as get_error:
                 print(f'⚠️  Grupo não encontrado ({get_error}), tentando entrar...')
             
@@ -381,22 +420,36 @@ class MemberAdder:
                         from telethon.tl.functions.messages import ImportChatInviteRequest
                         invite_hash = clean_link.split('/')[-1].replace('+', '')
                         print(f'🔐 Entrando em grupo privado (hash: {invite_hash})...')
-                        await client(ImportChatInviteRequest(invite_hash))
+                        await asyncio.wait_for(
+                            client(ImportChatInviteRequest(invite_hash)),
+                            timeout=20
+                        )
                     else:
                         # Grupo público
                         from telethon.tl.functions.channels import JoinChannelRequest
                         print(f'🌐 Entrando em grupo público: {clean_link}')
-                        await client(JoinChannelRequest(clean_link))
+                        await asyncio.wait_for(
+                            client(JoinChannelRequest(clean_link)),
+                            timeout=20
+                        )
                     
-                    print(f'🟢 [_ADD_ASYNC] Aguardando 2s após entrar...')
-                    await asyncio.sleep(2)  # Aguarda entrar
+                    print(f'🟢 [_ADD_ASYNC] Aguardando 3s após entrar...')
+                    await asyncio.sleep(3)  # Aguarda entrar
                     print('✅ Entrou no grupo destino com sucesso!')
                     if socketio:
                         emit_log(f'✅ Entrou no grupo destino', 'success', socketio)
                     
                     print(f'🟢 [_ADD_ASYNC] Pegando entity novamente...')
-                    target = await client.get_entity(target_group)
+                    target = await asyncio.wait_for(
+                        client.get_entity(target_group),
+                        timeout=15
+                    )
                     print(f'🟢 [_ADD_ASYNC] Entity obtida!')
+                except asyncio.TimeoutError:
+                    print(f'⏱️ Timeout ao tentar entrar no grupo destino')
+                    if socketio:
+                        emit_log(f'❌ Timeout ao entrar no grupo destino', 'error', socketio)
+                    return 0
                 except Exception as join_error:
                     print(f'❌ Erro ao entrar no grupo destino: {join_error}')
                     if socketio:
@@ -423,38 +476,45 @@ class MemberAdder:
                     user_to_add = None
                     
                     # DELAY ANTES DE PROCESSAR CADA MEMBRO (evita flood)
-                    print(f'🟢 [_ADD_ASYNC] Aguardando 2s antes de processar...')
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(1)
                     
                     # Tenta buscar o usuário de diferentes formas
                     member_name = member.get('first_name', 'Usuário')
                     
-                    # MÉTODO 1: Por username
-                    if member.get('username'):
-                        try:
-                            user_to_add = await client.get_entity(member['username'])
-                            print(f'📍 Encontrado por username: @{member["username"]}')
-                            if socketio:
-                                emit_log(f'📍 Encontrado: @{member["username"]}', 'info', socketio)
-                        except Exception as e:
-                            print(f'⚠️ Username @{member["username"]} não encontrado: {str(e)[:50]}')
-                    
-                    # MÉTODO 2: Por ID + access_hash
-                    if not user_to_add and member.get('id') and member.get('access_hash'):
+                    # MÉTODO 1: Por ID + access_hash (mais rápido)
+                    if member.get('id') and member.get('access_hash'):
                         try:
                             from telethon.tl.types import InputPeerUser
                             user_to_add = InputPeerUser(member['id'], member['access_hash'])
                             print(f'📍 Usando ID direto: {member_name} (ID: {member["id"]})')
                             if socketio:
-                                emit_log(f'📍 Usando ID: {member_name}', 'info', socketio)
+                                emit_log(f'📍 Preparando: {member_name}', 'info', socketio)
                         except Exception as e:
                             print(f'⚠️ Erro ao criar InputPeerUser: {str(e)[:50]}')
                     
-                    # MÉTODO 3: Tenta buscar pelo ID (atualiza access_hash)
+                    # MÉTODO 2: Por username (fallback)
+                    if not user_to_add and member.get('username'):
+                        try:
+                            user_to_add = await asyncio.wait_for(
+                                client.get_entity(member['username']),
+                                timeout=10
+                            )
+                            print(f'📍 Encontrado por username: @{member["username"]}')
+                            if socketio:
+                                emit_log(f'📍 Encontrado: @{member["username"]}', 'info', socketio)
+                        except asyncio.TimeoutError:
+                            print(f'⏱️ Timeout ao buscar @{member["username"]}')
+                        except Exception as e:
+                            print(f'⚠️ Username @{member["username"]} não encontrado: {str(e)[:50]}')
+                    
+                    # MÉTODO 3: Tenta buscar pelo ID puro (atualiza access_hash)
                     if not user_to_add and member.get('id'):
                         try:
                             print(f'🔄 Tentando atualizar dados de {member_name}...')
-                            user_to_add = await client.get_entity(member['id'])
+                            user_to_add = await asyncio.wait_for(
+                                client.get_entity(member['id']),
+                                timeout=10
+                            )
                             
                             # Atualiza o access_hash
                             if hasattr(user_to_add, 'access_hash'):
@@ -462,33 +522,35 @@ class MemberAdder:
                                 print(f'✅ Dados atualizados: {member_name}')
                                 if socketio:
                                     emit_log(f'✅ Dados atualizados: {member_name}', 'success', socketio)
+                        except asyncio.TimeoutError:
+                            print(f'⏱️ Timeout ao atualizar dados de {member_name}')
                         except Exception as e:
                             print(f'⚠️ Não conseguiu atualizar: {str(e)[:50]}')
                     
                     if not user_to_add:
                         print(f'❌ Não encontrado: {member_name} (ID: {member.get("id", "N/A")})')
                         if socketio:
-                            emit_log(f'❌ Não encontrado: {member_name}', 'warning', socketio)
+                            emit_log(f'⚠️ Pulando: {member_name}', 'warning', socketio)
                         member['added'] = True
                         continue
                     
-                    if not user_to_add:
-                        print(f'⚠️  Usuário não encontrado, pulando...')
-                        member['added'] = True
-                        continue
-                    
-                    # DELAY ANTES DE ADICIONAR (evita flood)
-                    await asyncio.sleep(3)
-                    
-                    # Adiciona o usuário ao grupo
+                    # Adiciona o usuário ao grupo (com timeout de 30s)
                     add_success = False
                     try:
-                        await client(InviteToChannelRequest(
-                            target,
-                            [user_to_add]
-                        ))
+                        await asyncio.wait_for(
+                            client(InviteToChannelRequest(
+                                target,
+                                [user_to_add]
+                            )),
+                            timeout=30
+                        )
                         add_success = True  # Se chegou aqui, adicionou com sucesso
                         print(f'✅ InviteToChannelRequest executado com sucesso')
+                    except asyncio.TimeoutError:
+                        print(f'⏱️ Timeout ao tentar adicionar {member_name} - Pode ter sido adicionado, pulando')
+                        # Considera como adicionado para não tentar novamente
+                        member['added'] = True
+                        continue
                     except Exception as invite_error:
                         error_msg = str(invite_error)
                         
@@ -510,6 +572,11 @@ class MemberAdder:
                         elif "USER_CHANNELS_TOO_MUCH" in error_msg:
                             print(f'⚠️  Usuário em muitos grupos, pulando...')
                             member['added'] = True
+                            continue
+                        elif "USER_ALREADY_PARTICIPANT" in error_msg or "USER_INVITED" in error_msg:
+                            print(f'✅ Usuário já está no grupo ou foi convidado')
+                            member['added'] = True
+                            added_count += 1
                             continue
                         else:
                             # Outros erros, re-lança para o except externo
