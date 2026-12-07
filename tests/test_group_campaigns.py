@@ -895,6 +895,25 @@ class CampaignStoreTests(unittest.TestCase):
     def leads(self, count=10):
         return self.store.import_leads('leads.json', json.dumps({'members': [{'id': 100 + n, 'username': f'lead_{n}', 'access_hash': 9000000000000000000 + n} for n in range(count)]}).encode(), cid=next(iter(self.store.snapshot()['campaigns']), {}).get('id'))
 
+    def test_compact_list_keeps_progress_and_skips_task_history(self):
+        cid, groups = self.task()
+        self.leads(2)
+        delivery = self.store.claim(cid, groups[0]['id'])
+        self.store.finish(delivery['id'], 'added')
+        self.store.event(cid, 'Evento da tarefa aberta')
+        other_id, _ = self.task()
+        self.store.event(other_id, 'Evento de outra tarefa')
+        with patch.object(self.store, 'present_events', side_effect=AssertionError('A lista não deve carregar histórico')):
+            listing = self.store.task_list()['campaigns']
+        selected = next(task for task in listing if task['id'] == cid)
+        self.assertTrue(selected['summary_only'])
+        self.assertEqual(selected['counts'], {'added': 1})
+        self.assertEqual(selected['groups'][0]['today_added'], 1)
+        self.assertNotIn('events', selected)
+        detail = self.store.snapshot(cid)['campaigns']
+        self.assertEqual([task['id'] for task in detail], [cid])
+        self.assertIn('Evento da tarefa aberta', [event['message'] for event in detail[0]['events']])
+
     def test_legacy_quota_read_does_not_upgrade_concurrent_wal_snapshot(self):
         cid, groups = self.task()
         self.leads(2)

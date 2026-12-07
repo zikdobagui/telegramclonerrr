@@ -531,6 +531,7 @@ class CampaignStore:
                 CREATE INDEX IF NOT EXISTS delivery_quota ON deliveries(campaign_id,slot,day,status);
                 CREATE INDEX IF NOT EXISTS delivery_task_quota ON deliveries(campaign_id,day,status);
                 CREATE INDEX IF NOT EXISTS delivery_retry_queue ON deliveries(campaign_id,group_id,status,id);
+                CREATE INDEX IF NOT EXISTS delivery_group_status ON deliveries(group_id,status);
 
                 CREATE TABLE IF NOT EXISTS delivery_reference_failures (
                     delivery_id INTEGER NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
@@ -538,6 +539,7 @@ class CampaignStore:
                     PRIMARY KEY(delivery_id,session_name));
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, campaign_id INTEGER NOT NULL, message TEXT NOT NULL, created REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS campaign_event_history ON events(campaign_id,id);
             ''')
             conn.execute('CREATE TABLE IF NOT EXISTS quota_cycles (campaign_id INTEGER NOT NULL, scope INTEGER NOT NULL, token TEXT NOT NULL, started REAL NOT NULL, expires REAL NOT NULL, PRIMARY KEY(campaign_id,scope))')
             conn.execute('CREATE TABLE IF NOT EXISTS log_clears (campaign_id INTEGER PRIMARY KEY, through_id INTEGER NOT NULL)')
@@ -1689,11 +1691,50 @@ class CampaignStore:
             event['context'] = context
         return events
 
-    def snapshot(self):
+    def task_list(self):
+        """Read the rows shown in the overview without loading activity or lead details."""
         with self.db() as conn:
-            ids = [row[0] for row in conn.execute('SELECT id FROM campaigns ORDER BY id DESC')]
-            result = {'total_leads': conn.execute('SELECT count(*) FROM leads WHERE canonical_id IS NULL').fetchone()[0], 'campaigns': []}
-            result['assigned_leads'] = conn.execute('SELECT count(*) FROM (SELECT cl.campaign_id,COALESCE(l.canonical_id,l.id) FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id GROUP BY cl.campaign_id,COALESCE(l.canonical_id,l.id))').fetchone()[0]
+            conn.execute('BEGIN')
+            tasks = {}
+            for row in conn.execute('SELECT id,name,status,error,settings FROM campaigns ORDER BY id DESC'):
+                task = dict(row)
+                settings = json.loads(task['settings'])
+                task['settings'] = {key: settings[key] for key in ('limit_scope', 'daily_limit')}
+                task.update(summary_only=True, groups=[], counts={})
+                tasks[task['id']] = task
+
+            for row in conn.execute("""SELECT g.campaign_id,g.slot,g.daily_limit,
+                                             json_extract(c.settings,'$.limit_scope') AS limit_scope
+                                      FROM groups g JOIN campaigns c ON c.id=g.campaign_id
+                                      WHERE g.current=1 ORDER BY g.slot"""):
+                task = tasks[row['campaign_id']]
+                cycle, _ = self.quota_cycle(conn, task['id'], row['slot'] if row['limit_scope'] == 'group' else 0)
+                added = conn.execute("""SELECT count(*) FROM deliveries
+                                        WHERE campaign_id=? AND slot=? AND day=? AND status='added'""",
+                                     (task['id'], row['slot'], cycle)).fetchone()[0]
+                task['groups'].append({'daily_limit': row['daily_limit'], 'today_added': added})
+
+            for row in conn.execute("""WITH selected AS (
+                                            SELECT DISTINCT cl.campaign_id, COALESCE(l.canonical_id,l.id) AS lead_id
+                                            FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
+                                        )
+                                        SELECT d.campaign_id,d.status,count(*) AS total
+                                        FROM deliveries d JOIN leads l ON l.id=d.lead_id
+                                        JOIN selected s ON s.campaign_id=d.campaign_id AND s.lead_id=COALESCE(l.canonical_id,l.id)
+                                        WHERE d.status IN ('added','unknown','sending')
+                                        GROUP BY d.campaign_id,d.status"""):
+                tasks[row['campaign_id']]['counts'][row['status']] = row['total']
+            return {'campaigns': list(tasks.values())}
+
+    def snapshot(self, task_id=None):
+        with self.db() as conn:
+            result = {'campaigns': []}
+            if task_id is None:
+                ids = [row[0] for row in conn.execute('SELECT id FROM campaigns ORDER BY id DESC')]
+                result['total_leads'] = conn.execute('SELECT count(*) FROM leads WHERE canonical_id IS NULL').fetchone()[0]
+                result['assigned_leads'] = conn.execute('SELECT count(*) FROM (SELECT cl.campaign_id,COALESCE(l.canonical_id,l.id) FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id GROUP BY cl.campaign_id,COALESCE(l.canonical_id,l.id))').fetchone()[0]
+            else:
+                ids = [row[0] for row in conn.execute('SELECT id FROM campaigns WHERE id=?', (task_id,))]
             for cid in ids:
                 task = self.get(cid)
                 source = conn.execute('SELECT filename,imported FROM campaign_sources WHERE campaign_id=?', (cid,)).fetchone()
@@ -1710,7 +1751,8 @@ class CampaignStore:
                 task['lead_progress'] = self._lead_progress(conn, cid)
                 task['execution_state'] = task['status']
                 task['execution_reason'] = ''
-                if task['status'] == 'running' and task['counts'].get('unknown') and not task['counts'].get('sending') and self.current_base_exhausted(cid, task['settings'].get('sessions', []), ignore_unknown=True):
+                snapshot_reconciling = task_id is None and task['status'] == 'running' and task['counts'].get('unknown') and not task['counts'].get('sending')
+                if snapshot_reconciling and self.current_base_exhausted(cid, task['settings'].get('sessions', []), ignore_unknown=True):
                     task['execution_state'] = 'reconciling'
                     task['execution_reason'] = f"Sem contatos novos disponíveis nesta lista. Verificando {task['counts']['unknown']} resultados anteriores sem confirmação. Nenhum contato incerto será reenviado sem verificar a participação no Telegram. Importe novos contatos para novas adições."
                 task['active_sessions'] = [row['session_name'] for row in conn.execute("SELECT DISTINCT session_name FROM deliveries WHERE campaign_id=? AND status='sending' AND session_name IS NOT NULL", (cid,))]
@@ -3863,7 +3905,15 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
         username = session['username']
         store = store_for(username)
         if request.method == 'GET':
-            result = store.snapshot()
+            if request.args.get('view') == 'compact':
+                result = store.task_list()
+                task_id = request.args.get('task', type=int)
+                if task_id is not None:
+                    detail = store.snapshot(task_id)['campaigns']
+                    if detail:
+                        result['campaigns'] = [detail[0] if task['id'] == task_id else task for task in result['campaigns']]
+            else:
+                result = store.snapshot()
             with guard:
                 result['worker_active'] = worker_busy(username)
                 result['active_worker_ids'] = [key[1] for key, worker in workers.items() if key[0] == username and worker.is_alive()]

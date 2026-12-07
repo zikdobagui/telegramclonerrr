@@ -80,7 +80,8 @@
     }
 
     function syncLogStream() {
-        if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden && selectedTaskId !== null) {
+        const selected = snapshot?.campaigns.find(task => task.id === selectedTaskId);
+        if (!document.hidden && el('comingSoon').classList.contains('active') && !el('campaign-monitor').hidden && selected && !selected.summary_only) {
             startLogStream();
         } else if (logStream) {
             logStream.close();
@@ -371,7 +372,7 @@
             const heading = task.querySelector('.gc-task-row');
             heading.tabIndex = detail ? -1 : 0;
             heading.setAttribute('aria-label', detail ? task.querySelector('h3').textContent : 'Abrir tarefa ' + task.querySelector('h3').textContent);
-            if (detail && selected) applyTaskPanel(task);
+            if (detail && selected && task.querySelector('.gc-history')) applyTaskPanel(task);
         });
         el('campaign-filter-empty').hidden = detail || !tasks.length || tasks.some(task => !task.hidden);
     }
@@ -388,14 +389,13 @@
         applyTaskView();
         syncLogStream();
         if (id !== null) {
-            const task = el('campaign-list').querySelector(`[data-task-id="${id}"]`);
-            task.querySelector('.gc-history').open = true;
             el('campaign-task-back').focus({preventScroll:true});
             el('campaign-monitor').scrollIntoView({block:'start', behavior:'instant'});
         } else {
             window.scrollTo({top:listScrollY, behavior:'instant'});
             el('campaign-task-search').focus({preventScroll:true});
         }
+        load();
     }
     function filterTasks() { applyTaskView(); }
     function customGroupNames() {
@@ -532,9 +532,10 @@
     }
     async function load() {
         const current = ++version;
+        const taskId = selectedTaskId;
         loadingTasks++;
         try {
-            const data = await api();
+            const data = await api(taskId === null ? '?view=compact' : `?view=compact&task=${taskId}`);
             if (current !== version) return;
             snapshot = data;
             if (taskLoadFailed) el('campaign-status').textContent = '';
@@ -552,7 +553,6 @@
             if (overview) overview.innerHTML = `<div><span>Tarefas</span><strong>${data.campaigns.length}</strong><small>no seu painel</small></div><div><span>Em execução</span><strong>${totals.running}</strong><small>tarefas ativas</small></div><div><span>Adições confirmadas</span><strong>${totals.added.toLocaleString('pt-BR')}</strong><small>histórico das tarefas</small></div><div><span>Sem confirmação</span><strong>${totals.pending.toLocaleString('pt-BR')}</strong><small>resultados a verificar</small></div>`;
             // Preserve forms while the user is editing a group.
             if (groupActionSubmitting || (el('campaign-list').contains(document.activeElement) && document.activeElement.matches('input')) || [...el('campaign-list').querySelectorAll('input[name="password"]')].some(input => input.value)) return;
-            const firstTaskRender = !el('campaign-list').querySelector('.gc-task');
             const openDetails = new Set([...el('campaign-list').querySelectorAll('details[open][data-detail]')].map(detail => detail.dataset.detail));
             const logScroll = new Map([...el('campaign-list').querySelectorAll('.gc-history')].map(history => [history.dataset.detail, history.querySelector('.gc-log-list')?.scrollTop || 0]));
             el('campaign-list').innerHTML = data.campaigns.map(task => {
@@ -564,7 +564,7 @@
                 const counts = task.counts;
                 const leadProgress = task.lead_progress || {total: task.lead_count || 0, remaining: null, completed: null};
                 taskLogCounts.set(task.id, counts);
-                rememberEvents(task.id, task.events, task.logs_cleared_through || 0);
+                if (!task.summary_only) rememberEvents(task.id, task.events, task.logs_cleared_through || 0);
                 const perGroup = task.settings.limit_scope === 'group';
                 const dailyGoal = perGroup ? task.groups.reduce((sum, group) => sum + group.daily_limit, 0) : task.settings.daily_limit;
                 const dailyAdded = task.groups.reduce((sum, group) => sum + (group.today_added || 0), 0);
@@ -582,7 +582,7 @@
                         <span class="gc-row-indicator" title="${sessionWaits.length} sessões em espera${task.error ? ' · Tarefa com erro' : ''}">${task.error ? 'Erro' : sessionWaits.length ? '⚠ ' + sessionWaits.length : ''}</span>
                         <span class="gc-row-toggle" aria-hidden="true">→</span>
                     </summary>
-                    <div class="gc-task-body">
+                    ${task.summary_only ? '<p class="gc-task-body" data-task-loading role="status">Carregando detalhes da tarefa…</p>' : `<div class="gc-task-body">
                     <div class="gc-task-actionbar"><div class="gc-task-actions">${task.status === 'running' ? `<button class="btn btn-warning" data-action="pause" data-id="${task.id}">Pausar tarefa</button>` : `<button class="btn btn-primary" data-action="start" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''}>${draining ? 'Pausando…' : 'Iniciar tarefa'}</button>`}<button type="button" class="btn gc-edit-task" data-action="edit" data-id="${task.id}" ${busy || !task.groups.length ? 'disabled' : ''} title="${busy ? editHint : 'Editar nome, sessões, metas e contatos'}">Editar tarefa</button><button type="button" class="btn" data-action="copy-links" data-id="${task.id}" ${task.groups.some(group => groupShareLink(group)) ? '' : 'disabled'}>Copiar links</button></div>${busy ? `<small>${editHint}</small>` : ''}</div>
                     <div class="gc-operation-summary">
                         <div class="gc-remaining"><span>Contatos restantes</span><strong data-lead-remaining="${task.id}">${leadProgress.remaining == null ? '—' : leadProgress.remaining.toLocaleString('pt-BR')}</strong><small><b data-lead-completed="${task.id}">${leadProgress.completed == null ? '—' : leadProgress.completed.toLocaleString('pt-BR')}</b> concluídos de <b data-lead-total="${task.id}">${leadProgress.total.toLocaleString('pt-BR')}</b> contatos</small><small>${task.settings.dedup === 'group' ? 'Baixa após confirmar em todos os grupos.' : 'Baixa a cada adição confirmada.'}</small></div>
@@ -624,7 +624,7 @@
                         </form>${ownershipControls(task, group, busy)}${deletionControls(task, group, busy)}</div>
                     </details>`).join('')}</div></details>
 
-                    </div>
+                    </div>`}
                     </details>
                 </section>`;
             }).join('') || '<div class="gc-empty"><i class="fas fa-layer-group" aria-hidden="true"></i><h3>Sua primeira tarefa começa aqui</h3><p>Escolha os grupos e as sessões. Depois de salvar, ela aparecerá neste espaço.</p><button class="btn btn-primary" type="button" data-reveal="campaign-builder">Criar minha primeira tarefa</button></div>';
@@ -638,7 +638,7 @@
             updateClocks();
             el('campaign-list').querySelectorAll('details[data-detail]').forEach(detail => detail.open = openDetails.has(detail.dataset.detail));
             applyTaskView();
-            if (firstTaskRender && selectedTaskId !== null) el('campaign-list').querySelector(`[data-task-id="${selectedTaskId}"] .gc-history`).open = true;
+            syncLogStream();
             el('campaign-list').querySelectorAll('.gc-history').forEach(history => {
                 const list = history.querySelector('.gc-log-list');
                 if (list) list.scrollTop = logScroll.get(history.dataset.detail) || 0;
@@ -649,6 +649,8 @@
             console.error('Falha ao carregar tarefas de grupos:', error);
             el('campaign-status').textContent = error.message;
             el('campaign-task-summary').textContent = 'Não foi possível carregar as tarefas. Clique em Atualizar para tentar novamente.';
+            const loading = el('campaign-list').querySelector(`[data-task-id="${taskId}"] [data-task-loading]`);
+            if (loading) loading.textContent = 'Não foi possível abrir esta tarefa agora. Volte à lista e tente novamente.';
             if (!el('campaign-list').children.length) el('campaign-list').innerHTML = '<p class="gc-alert" role="alert">As tarefas não foram carregadas. Use Atualizar para tentar novamente.</p>';
         } finally {
             loadingTasks--;
