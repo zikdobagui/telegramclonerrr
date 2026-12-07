@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, has_request_context, g
+from flask import render_template, request, jsonify, session, redirect, url_for, has_request_context, g
 from flask_socketio import SocketIO, emit, join_room
 from werkzeug.local import LocalProxy
 import os
@@ -12,6 +12,7 @@ import re
 from uuid import uuid4
 import asyncio
 import subprocess
+import logging
 from functools import lru_cache, wraps
 from datetime import datetime
 from werkzeug.utils import secure_filename
@@ -23,7 +24,8 @@ from user_manager import UserManager
 from channel_cloner import CloneManager
 from session_creator import SessionCreator, get_session_creator, set_session_creator, remove_session_creator
 from config import CONFIG_FILE, SESSIONS_DIR, DATA_DIR, MEMBERS_FILE
-from logger import log_info, log_error, log_warning, log_debug, log_section, log_separator
+from logger import central_logger, log_info, log_error, log_warning, log_debug, log_section, log_separator
+from runtime_diagnostics import DiagnosticFlask, install_http_diagnostics, install_process_diagnostics, record_event, report_exception
 from data_store import atomic_write_json, load_json_file
 from operations_store import OperationsStore
 from group_campaigns import register_campaign_routes
@@ -36,10 +38,23 @@ for stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-app = Flask(__name__)
+app = DiagnosticFlask(__name__)
+install_http_diagnostics(app)
+central_logger.exception_reporter = report_exception
 app.config['SECRET_KEY'] = 'telegram-automation-secret-key-2024-multi-user'
 app.config['PERMANENT_SESSION_LIFETIME'] = 86400  # 24 horas
 socketio = SocketIO(app, cors_allowed_origins="*")
+
+
+@socketio.on_error_default
+def log_socket_error(error):
+    name = str((getattr(request, 'event', None) or {}).get('message', ''))
+    trace_id = uuid4().hex
+    report_exception('socket.exception', error, trace_id=trace_id,
+                     socket_event=name if re.fullmatch(r'[a-zA-Z0-9_:-]{1,80}', name) else 'unknown')
+    emit('error', {'message': 'Não foi possível concluir a operação.', 'trace_id': trace_id})
+
+
 thread_context = threading.local()
 
 def get_build_version():
@@ -746,13 +761,17 @@ def init_user_managers():
 @app.before_request
 def before_request():
     """Inicializa managers antes de cada request autenticado"""
+    if request.method == 'GET' and request.endpoint in {
+        'campaigns_api', 'campaign_session_options', 'campaign_dashboard_summary', 'campaign_event_stream',
+    }:
+        return
     if 'username' in session and request.endpoint not in ['login_page', 'login', 'register', 'static']:
         init_user_managers()
         try:
             automation_manager.load_config()
             session_manager.load_sessions(force_reload=True)
         except Exception as refresh_error:
-            print(f'⚠️ Erro ao recarregar dados do usuário antes da request: {refresh_error}')
+            report_exception('http.manager_refresh_failed', refresh_error)
 
 @app.after_request
 def after_request(response):
@@ -6616,6 +6635,8 @@ register_whatsapp_routes(app, login_required, whatsapp_service)
 if __name__ == '__main__':
     # Discloud usa porta 8080
     port = int(os.environ.get('PORT', 8080))
+    install_process_diagnostics()
+    record_event('server.start', logging.INFO, service='telegram-clone-site', port=port)
     group_campaign_supervisor.start()
     whatsapp_service.start()
     restore_saved_reaction_monitors()

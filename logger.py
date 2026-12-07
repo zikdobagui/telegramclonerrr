@@ -5,12 +5,15 @@ Todos os logs do sistema são salvos aqui para debug
 
 import logging
 import os
+import sys
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from config import DATA_DIR
 
 class CentralLogger:
     def __init__(self):
         self.log_file = os.path.join(DATA_DIR, 'system.log')
+        self.exception_reporter = None
         
         # Configura o logger
         self.logger = logging.getLogger('TelegramAutomation')
@@ -20,7 +23,7 @@ class CentralLogger:
         self.logger.handlers = []
         
         # Handler para arquivo
-        file_handler = logging.FileHandler(self.log_file, encoding='utf-8')
+        file_handler = RotatingFileHandler(self.log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
         file_handler.setLevel(logging.DEBUG)
         
         # Handler para console
@@ -53,6 +56,11 @@ class CentralLogger:
     
     def error(self, message, module='SYSTEM', exc_info=False):
         """Log de erro"""
+        error = sys.exception()
+        if error is not None and self.exception_reporter is not None:
+            if not str(message).startswith('Traceback ('):
+                self.exception_reporter('app.handled_exception', error, module=module)
+            return
         self.logger.error(f'[{module}] {message}', exc_info=exc_info)
     
     def critical(self, message, module='SYSTEM', exc_info=False):

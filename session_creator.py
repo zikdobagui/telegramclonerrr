@@ -8,6 +8,7 @@ import threading
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError, PhoneCodeInvalidError, PhoneNumberInvalidError
 from logger import log_info, log_error, log_warning
+from runtime_diagnostics import observe_asyncio_error
 
 class SessionCreator:
     def __init__(self, api_id, api_hash, phone, sessions_dir):
@@ -18,6 +19,7 @@ class SessionCreator:
         self.client = None
         self.phone_code_hash = None
         self.loop = asyncio.new_event_loop()  # Cria loop dedicado
+        self.loop.set_exception_handler(observe_asyncio_error)
         self.thread = None
         self.owner = None
         self.operation_lock = threading.Lock()

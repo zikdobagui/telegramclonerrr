@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from functools import wraps
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from runtime_diagnostics import observe_asyncio_error, observe_phase, report_exception
 
 
 BRASILIA_TIMEZONE = ZoneInfo('America/Sao_Paulo')
@@ -448,6 +449,24 @@ def integer(value, label, low=1, high=10000):
     if not low <= result <= high:
         raise ValueError(f'{label}: use um valor entre {low} e {high}')
     return result
+
+
+# Drive the lookup from each delivery. Both branches use indexed identity
+# lookups, even when SQLite chooses not to index a computed CTE.
+DELIVERY_CONTACT_SELECTED = """
+    (EXISTS (
+        SELECT 1 FROM campaign_leads direct
+        JOIN leads identity ON identity.id=direct.lead_id
+        WHERE direct.campaign_id=d.campaign_id
+          AND direct.lead_id=COALESCE(l.canonical_id,l.id)
+          AND identity.canonical_id IS NULL
+    ) OR EXISTS (
+        SELECT 1 FROM leads alias
+        CROSS JOIN campaign_leads linked
+        WHERE alias.canonical_id=COALESCE(l.canonical_id,l.id)
+          AND linked.campaign_id=d.campaign_id AND linked.lead_id=alias.id
+    ))
+"""
 
 
 class CampaignStore:
@@ -1121,24 +1140,20 @@ class CampaignStore:
         settings = json.loads(conn.execute('SELECT settings FROM campaigns WHERE id=?', (cid,)).fetchone()[0])
         per_group = settings.get('dedup') == 'group'
         targets = conn.execute('SELECT count(*) FROM groups WHERE campaign_id=? AND current=1', (cid,)).fetchone()[0]
-        total, completed = conn.execute('''
-            WITH selected AS (
-                SELECT DISTINCT COALESCE(l.canonical_id,l.id) AS id
-                FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
-                WHERE cl.campaign_id=?
-            ), completed AS (
+        total = CampaignStore._lead_count(conn, cid)
+        completed = conn.execute(f'''
+            SELECT count(*) FROM (
                 SELECT COALESCE(l.canonical_id,l.id) AS id
                 FROM deliveries d JOIN leads l ON l.id=d.lead_id
-                JOIN selected s ON s.id=COALESCE(l.canonical_id,l.id)
                 WHERE d.campaign_id=? AND d.status='added'
+                  AND {DELIVERY_CONTACT_SELECTED}
                   AND (?=0 OR EXISTS (
                       SELECT 1 FROM groups g WHERE g.campaign_id=d.campaign_id
                       AND g.current=1 AND g.slot=d.scope))
                 GROUP BY COALESCE(l.canonical_id,l.id)
                 HAVING count(DISTINCT d.scope)>=?
             )
-            SELECT (SELECT count(*) FROM selected),(SELECT count(*) FROM completed)
-        ''', (cid, cid, int(per_group), max(1, targets) if per_group else 1)).fetchone()
+        ''', (cid, int(per_group), max(1, targets) if per_group else 1)).fetchone()[0]
         return {'total': total, 'completed': completed, 'remaining': max(0, total - completed),
                 'mode': 'all_groups' if per_group else 'one_group'}
 
@@ -1234,19 +1249,12 @@ class CampaignStore:
 
     @staticmethod
     def _delivery_counts(conn, cid):
-        return dict(conn.execute("""
-            WITH selected AS (
-                SELECT DISTINCT COALESCE(lead.canonical_id,lead.id) AS id
-                FROM campaign_leads link JOIN leads lead ON lead.id=link.lead_id
-                WHERE link.campaign_id=?
-            )
+        return dict(conn.execute(f"""
             SELECT d.status,count(*)
-            FROM deliveries d JOIN leads delivered ON delivered.id=d.lead_id
-            JOIN selected
-              ON selected.id=COALESCE(delivered.canonical_id,delivered.id)
-            WHERE d.campaign_id=?
+            FROM deliveries d JOIN leads l ON l.id=d.lead_id
+            WHERE d.campaign_id=? AND {DELIVERY_CONTACT_SELECTED}
             GROUP BY d.status
-        """, (cid, cid)))
+        """, (cid,)))
 
     def export_leads(self, cid):
         """Export only this task's selected identities, without delivery/session data."""
@@ -1714,14 +1722,10 @@ class CampaignStore:
                                      (task['id'], row['slot'], cycle)).fetchone()[0]
                 task['groups'].append({'daily_limit': row['daily_limit'], 'today_added': added})
 
-            for row in conn.execute("""WITH selected AS (
-                                            SELECT DISTINCT cl.campaign_id, COALESCE(l.canonical_id,l.id) AS lead_id
-                                            FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
-                                        )
-                                        SELECT d.campaign_id,d.status,count(*) AS total
+            for row in conn.execute(f"""SELECT d.campaign_id,d.status,count(*) AS total
                                         FROM deliveries d JOIN leads l ON l.id=d.lead_id
-                                        JOIN selected s ON s.campaign_id=d.campaign_id AND s.lead_id=COALESCE(l.canonical_id,l.id)
                                         WHERE d.status IN ('added','unknown','sending')
+                                          AND {DELIVERY_CONTACT_SELECTED}
                                         GROUP BY d.campaign_id,d.status"""):
                 tasks[row['campaign_id']]['counts'][row['status']] = row['total']
             return {'campaigns': list(tasks.values())}
@@ -1785,14 +1789,10 @@ class CampaignStore:
             ).fetchone()[0]
             tasks = [dict(row) for row in conn.execute('SELECT id, name, status FROM campaigns ORDER BY id DESC')]
             added = dict(conn.execute(
-                """WITH selected AS (
-                    SELECT DISTINCT cl.campaign_id, COALESCE(l.canonical_id, l.id) AS lead_id
-                    FROM campaign_leads cl JOIN leads l ON l.id=cl.lead_id
-                )
-                SELECT d.campaign_id, count(*)
+                f"""SELECT d.campaign_id, count(*)
                 FROM deliveries d JOIN leads l ON l.id=d.lead_id
-                JOIN selected s ON s.campaign_id=d.campaign_id AND s.lead_id=COALESCE(l.canonical_id, l.id)
-                WHERE d.status='added' GROUP BY d.campaign_id"""
+                WHERE d.status='added' AND {DELIVERY_CONTACT_SELECTED}
+                GROUP BY d.campaign_id"""
             ))
             groups = {}
             for row in conn.execute("""SELECT g.campaign_id, g.status FROM groups g
@@ -2853,6 +2853,7 @@ class CampaignConnectionPool:
 
     def __init__(self):
         self.loop = asyncio.new_event_loop()
+        self.loop.set_exception_handler(observe_asyncio_error)
         self.clients = {}
         self.client_locks = {}
         self.members = {}
@@ -3582,6 +3583,7 @@ async def campaign_loop(store, cid, gateway):
                         message = f'[ACESSO] {kind}: {error}. Falha de acesso ou permissão; não confirma exclusão ou banimento do grupo.'
                     else:
                         message = f'[OPERACAO] {kind}: {error}. A operação precisa de revisão; a queda do grupo não foi confirmada.'
+                    report_exception('campaign.group_exception', error, task_id=cid, group_slot=group['slot'])
                     store.group_update(gid, status='error', error=message[:1000])
                     store.event(cid, f"Grupo {group['slot']}: {message} As outras tarefas e grupos disponíveis continuam.")
                     worked = True
@@ -3610,7 +3612,7 @@ async def campaign_loop(store, cid, gateway):
     except Exception as error:
         # A campaign must only stop on an explicit user pause. The worker
         # below recreates the gateway and resumes this loop after this log.
-        logging.getLogger(__name__).exception('Falha no executor da tarefa %s', cid)
+        report_exception('campaign.executor_exception', error, task_id=cid)
         store.event(cid, f'Erro inesperado no executor: {error}. A tarefa permanece ativa.')
     finally:
         await gateway.close()
@@ -3633,8 +3635,8 @@ class CampaignSupervisor:
     def scan(self):
         try:
             self.restore()
-        except Exception:
-            logging.getLogger(__name__).exception('Falha na supervisão das tarefas de grupos; nova tentativa no próximo ciclo')
+        except Exception as error:
+            report_exception('campaign.supervisor_exception', error)
 
     def start(self):
         with self._guard:
@@ -3657,7 +3659,7 @@ class CampaignSupervisor:
 
 def register_campaign_routes(app, login_required, get_paths, get_sessions, get_api, check_lock, set_lock, get_locks,
                              list_usernames=None, get_background_api=None):
-    from flask import request, jsonify, session
+    from flask import g, request, jsonify, session
     workers = {}
     stores = {}
     known_users = set()
@@ -3808,8 +3810,8 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                             start_worker(username, cid, resuming=True)
                         except Exception as error:
                             store.event_recent(cid, f'Retomada automática aguardando: {error}. Nova verificação em 30 segundos.', seconds=300)
-            except Exception:
-                logging.getLogger(__name__).exception('Não foi possível restaurar tarefas de grupos de %s', username)
+            except Exception as error:
+                report_exception('campaign.restore_exception', error)
 
     def endpoint(function):
         from functools import wraps
@@ -3826,13 +3828,14 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
     def campaign_event_stream():
         from flask import Response
         store = store_for(session['username'])
+        trace_id = getattr(g, 'diagnostic_id', None)
         after = request.headers.get('Last-Event-ID') or request.args.get('after')
         if after is None and request.args.get('tail') == '1':
             with store.db() as conn:
                 after = conn.execute('SELECT COALESCE(MAX(id), 0) FROM events').fetchone()[0]
         cursor = max(0, int(after or 0))
 
-        def generate():
+        def stream_rows():
             nonlocal cursor
             while True:
                 with store.db() as conn:
@@ -3849,6 +3852,12 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
                 else:
                     yield ': heartbeat\n\n'
                 time.sleep(3)
+
+        def generate():
+            try:
+                yield from stream_rows()
+            except Exception as error:
+                report_exception('campaign.activity_stream_exception', error, trace_id=trace_id)
 
         return Response(generate(), mimetype='text/event-stream', headers={
             'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no'})
@@ -3903,20 +3912,25 @@ def register_campaign_routes(app, login_required, get_paths, get_sessions, get_a
     @endpoint
     def campaigns_api():
         username = session['username']
-        store = store_for(username)
+        with observe_phase('campaign.store'):
+            store = store_for(username)
         if request.method == 'GET':
             if request.args.get('view') == 'compact':
-                result = store.task_list()
+                with observe_phase('campaign.task_list'):
+                    result = store.task_list()
                 task_id = request.args.get('task', type=int)
                 if task_id is not None:
-                    detail = store.snapshot(task_id)['campaigns']
+                    with observe_phase('campaign.task_detail'):
+                        detail = store.snapshot(task_id)['campaigns']
                     if detail:
                         result['campaigns'] = [detail[0] if task['id'] == task_id else task for task in result['campaigns']]
             else:
-                result = store.snapshot()
-            with guard:
-                result['worker_active'] = worker_busy(username)
-                result['active_worker_ids'] = [key[1] for key, worker in workers.items() if key[0] == username and worker.is_alive()]
+                with observe_phase('campaign.full_snapshot'):
+                    result = store.snapshot()
+            with observe_phase('campaign.worker_state'):
+                with guard:
+                    result['worker_active'] = worker_busy(username)
+                    result['active_worker_ids'] = [key[1] for key, worker in workers.items() if key[0] == username and worker.is_alive()]
             return jsonify(success=True, **result)
         payload, lead_upload = campaign_save_payload()
         sessions = get_sessions(username).load_sessions()

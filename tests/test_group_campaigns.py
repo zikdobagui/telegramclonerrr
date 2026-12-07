@@ -914,6 +914,32 @@ class CampaignStoreTests(unittest.TestCase):
         self.assertEqual([task['id'] for task in detail], [cid])
         self.assertIn('Evento da tarefa aberta', [event['message'] for event in detail[0]['events']])
 
+    def test_delivery_counts_use_indexed_lookup_for_large_selected_base(self):
+        cid, groups = self.task()
+        group = groups[0]
+        self.leads(1703)
+        with self.store.db() as conn:
+            first_id = conn.execute('SELECT min(id) FROM leads').fetchone()[0]
+            alias_id = conn.execute("INSERT INTO leads(payload,canonical_id,created) VALUES('{}',?,?)",
+                                    (first_id, time.time())).lastrowid
+            conn.execute('UPDATE campaign_leads SET lead_id=? WHERE campaign_id=? AND lead_id=?',
+                         (alias_id, cid, first_id))
+            conn.execute("""INSERT INTO deliveries(campaign_id,group_id,slot,lead_id,scope,day,status)
+                            SELECT ?,?,?,id,0,'historic','added' FROM leads WHERE id<>?""",
+                         (cid, group['id'], group['slot'], alias_id))
+
+        with self.store.db() as conn:
+            # Count virtual-machine steps, rather than relying on a wall-clock deadline.
+            callbacks = iter(range(100))
+            conn.set_progress_handler(lambda: next(callbacks, None) is None, 5000)
+            try:
+                self.assertEqual(self.store._delivery_counts(conn, cid), {'added': 1703})
+                self.assertEqual(self.store._lead_progress(conn, cid)['completed'], 1703)
+            finally:
+                conn.set_progress_handler(None, 0)
+        self.assertEqual(self.store.task_list()['campaigns'][0]['counts'], {'added': 1703})
+        self.assertEqual(self.store.dashboard_summary()['campaigns'][0]['counts'], {'added': 1703})
+
     def test_legacy_quota_read_does_not_upgrade_concurrent_wal_snapshot(self):
         cid, groups = self.task()
         self.leads(2)
