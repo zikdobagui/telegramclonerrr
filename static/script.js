@@ -2511,10 +2511,13 @@ socket.on('extraction_complete', (data) => {
     setExtractionState('idle', `Concluída · ${data.count} registros`);
     window.extractionCancelling = false;
     if (data.list) {
-        const uniqueText = Number.isInteger(data.unique_count) ? ` (${data.unique_count} pessoas únicas)` : '';
-        addLog('extract-logs', `✅ Extração por lista: ${data.count} registros em ${(data.files || []).length} arquivos${uniqueText}.`, 'success');
-        addLog('extract-logs', `📋 Para importar todos os grupos neste login, baixe e importe o índice ${data.index_file}. Um arquivo individual importa apenas aquele grupo.`, 'info');
-        showNotification('Extração por lista concluída. Baixe o índice em Arquivos extraídos para importar todos os grupos.', 'success');
+        const uniqueCount = Number.isInteger(data.unique_count) ? data.unique_count : data.count;
+        const repeatedCount = Number.isInteger(data.repeated_records) ? data.repeated_records : Math.max(0, data.count - uniqueCount);
+        addLog('extract-logs', `✅ Resumo: ${(data.files || []).length} grupos concluídos.`, 'success');
+        addLog('extract-logs', `👥 ${data.count.toLocaleString('pt-BR')} registros somados · ${uniqueCount.toLocaleString('pt-BR')} pessoas únicas.`, 'success');
+        if (repeatedCount) addLog('extract-logs', `🔁 ${repeatedCount.toLocaleString('pt-BR')} registros são repetições de pessoas presentes em mais de um grupo.`, 'info');
+        addLog('extract-logs', `📁 Para importar todos os grupos, use o índice ${data.index_file}.`, 'info');
+        showNotification(`Extração concluída: ${(data.files || []).length} grupos, ${uniqueCount.toLocaleString('pt-BR')} pessoas únicas.`, 'success');
     } else if (data.split && data.batches > 0) {
         // Extração com divisão em lotes
         addLog('extract-logs', `✅ Extração completa! ${data.count} membros extraídos`, 'success');

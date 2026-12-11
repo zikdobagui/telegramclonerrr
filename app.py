@@ -3266,7 +3266,9 @@ def handle_extract_members_list(data):
                     return
 
                 def progress_callback(log_type, message):
-                    emit_extract_log(f'[Grupo {idx}] {message}', log_type)
+                    # The extractor emits page-by-page diagnostics. Keep those
+                    # out of the main panel; the group summary below is the
+                    # user-facing progress line.
                     if cancel_event.is_set():
                         extractor.cancel()
 
@@ -3309,6 +3311,7 @@ def handle_extract_members_list(data):
                         'list_batch_number': idx,
                         'total_groups_in_list': len(group_links),
                         'total_members': len(members),
+                        'extraction_stats': extractor.last_stats,
                         'members': members
                     }
                     atomic_write_json(os.path.join(paths['data_dir'], filename), output_data)
@@ -3317,10 +3320,22 @@ def handle_extract_members_list(data):
                             'filename': filename,
                             'group_name': group_name,
                             'source_group_link': group_link,
-                            'total_members': len(members)
+                            'total_members': len(members),
+                            'extraction_stats': extractor.last_stats
                         })
                     shutil.rmtree(worker_data_dir, ignore_errors=True)
-                    emit_extract_log(f'✅ Grupo {idx}/{len(group_links)} concluído: {len(members)} membros · {filename}', 'success')
+                    stats = extractor.last_stats
+                    excluded = stats.get('excluded_by_filters', 0)
+                    bots = stats.get('bots_or_deleted', 0)
+                    filter_text = ', '.join(stats.get('filters') or []) or 'nenhum filtro'
+                    emit_extract_log(
+                        f'✅ {idx}/{len(group_links)} · {group_name}: {len(members):,} salvos; '
+                        f'{bots:,} bots/deletados ignorados; {excluded:,} fora do filtro ({filter_text}).'
+                        .replace(f'{len(members):,}', f'{len(members):,}'.replace(',', '.'))
+                        .replace(f'{bots:,}', f'{bots:,}'.replace(',', '.'))
+                        .replace(f'{excluded:,}', f'{excluded:,}'.replace(',', '.')),
+                        'success'
+                    )
                 with progress_lock:
                     progress_state['done'] += 1
                     done = progress_state['done']
@@ -3359,18 +3374,27 @@ def handle_extract_members_list(data):
                     'files': created_files
                 }, f, indent=4, ensure_ascii=False)
 
-            emit_extract_log(f'✅ Extração por lista finalizada: {len(created_files)} arquivo(s)', 'success')
+            total_records = sum(item['total_members'] for item in created_files)
             unique_members = deduplicate_members([
                 member
                 for item in created_files
                 for member in load_members_from_file(os.path.join(paths['data_dir'], item['filename']))
             ])
-            emit_extract_log(f'📊 Total salvo: {sum(item["total_members"] for item in created_files)} registros em {len(created_files)} grupo(s), {len(unique_members)} pessoas únicas.', 'success')
-            emit_extract_log(f'📋 Índice criado: {index_filename}', 'success')
+            unique_count = len(unique_members)
+            repeated_records = max(0, total_records - unique_count)
+            emit_extract_log(f'✅ PROCESSO FINALIZADO · {len(created_files)} de {len(group_links)} grupos concluídos.', 'success')
+            emit_extract_log(f'👥 {total_records:,} registros somados entre grupos.'.replace(',', '.'), 'success')
+            emit_extract_log(f'🔁 {unique_count:,} pessoas únicas; {repeated_records:,} registros repetidos entre grupos.'.replace(',', '.'), 'info')
+            emit_extract_log(f'📁 Índice para importar todos os grupos: {index_filename}', 'info')
+            index_payload = load_json_file(index_path, {})
+            index_payload['unique_members'] = unique_count
+            index_payload['repeated_records_across_groups'] = repeated_records
+            atomic_write_json(index_path, index_payload)
             emit_to_user('extraction_complete', {
                 'count': sum(item['total_members'] for item in created_files),
                 'list': True,
-                'unique_count': len(unique_members),
+                'unique_count': unique_count,
+                'repeated_records': repeated_records,
                 'files': created_files,
                 'index_file': index_filename
             }, current_username)

@@ -65,6 +65,13 @@ class MemberExtractor:
         self.members_file = members_file or MEMBERS_FILE
         self.progress_callback = None
         self.last_error = None
+        self.last_stats = {
+            'received': 0,
+            'bots_or_deleted': 0,
+            'excluded_by_filters': 0,
+            'saved': 0,
+            'filters': []
+        }
         self.cancel_event = threading.Event()
         self._active_loop = None
         self._active_task = None
@@ -610,11 +617,19 @@ class MemberExtractor:
                     'extracted_by_user_id': getattr(me, 'id', None),
                     'added': False
                 })
+
+            self.last_stats = {
+                'received': len(all_participants),
+                'bots_or_deleted': filtered_count,
+                'excluded_by_filters': user_filter_count,
+                'saved': len(members_data),
+                'filters': active_filters
+            }
             
             if self.progress_callback:
-                self.progress_callback('warning', f'🚫 Filtrados: {filtered_count} (bots/deletados)')
+                self.progress_callback('info', f'🚫 Bots/deletados ignorados: {filtered_count}')
                 if user_filter_count:
-                    self.progress_callback('warning', f'🔎 Removidos pelos filtros escolhidos: {user_filter_count}')
+                    self.progress_callback('info', f'🔎 Não atenderam aos filtros ({", ".join(active_filters)}): {user_filter_count}')
 
             if not members_data:
                 self.last_error = (
