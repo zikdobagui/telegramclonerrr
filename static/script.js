@@ -1192,18 +1192,20 @@ async function loadSessionsForExtract() {
     
     data.sessions
         .map((session, originalIndex) => ({session, originalIndex}))
-        .filter(({session}) => session.active)
         .forEach(({session, originalIndex}) => {
         const taskInfo = sessionTaskMap[String(originalIndex)] || null;
         const isBlocked = blockedSessions.includes(originalIndex);
         const isReserved = reservedSessions.includes(originalIndex);
         const isFlood = session.status === 'flood';
-        const disabled = false;
+        const sessionStatus = String(session.status || 'active').toLowerCase();
+        const disabled = session.active === false || ['disconnected', 'unauthorized', 'invalid', 'auth_key_duplicated'].includes(sessionStatus);
         
         const displayName = session.first_name || session.name || session.phone || session.session_name || `Sessão ${originalIndex + 1}`;
         const username = session.username ? `@${session.username}` : (session.phone || session.session_name || '');
         let label = username ? `${displayName} (${username})` : displayName;
-        if (isBlocked) {
+        if (disabled) {
+            label += ' · DESCONECTADA';
+        } else if (isBlocked) {
             label += ` · EM TAREFA #${taskInfo?.task_id || ''}`.trim();
         } else if (isReserved) {
             const statusText = taskInfo?.status === 'paused' ? 'PAUSADA' : 'RESERVADA';
@@ -1249,8 +1251,9 @@ function renderExtractSessionList(filterText = '') {
     } else {
         list.innerHTML = visibleRows.map(row => {
             const selected = selectedExtractSessionIndexes.has(String(row.index));
-            let status = 'Livre';
-            if (row.isBlocked) status = `Em tarefa #${row.taskInfo?.task_id || ''}`.trim();
+            let status = row.disabled ? (row.sessionStatusLabel || 'Desconectada') : 'Livre';
+            if (row.disabled) status = 'Desconectada';
+            else if (row.isBlocked) status = `Em tarefa #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isReserved) status = `${row.taskInfo?.status === 'paused' ? 'Tarefa pausada' : 'Reservada'} #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isFlood) status = 'Flood liberado';
 
@@ -1280,7 +1283,10 @@ function renderExtractSessionList(filterText = '') {
 function selectExtractSession(index, checked) {
     const row = extractSessionRows.find(item => String(item.index) === String(index));
     if (!row) return;
-    if (row.disabled && !row.inTask) return;
+    if (row.disabled) {
+        showNotification('Esta sessão está desconectada. Valide ou substitua a sessão antes de extrair.', 'warning');
+        return;
+    }
     if (checked) selectedExtractSessionIndexes.add(String(index));
     else selectedExtractSessionIndexes.delete(String(index));
     renderExtractSessionList(document.getElementById('extract-session-search')?.value || '');
@@ -2401,6 +2407,9 @@ socket.on('extract_log', (data) => {
     if (data.message?.includes('Extração cancelada')) {
         setExtractionState('idle', 'Extração cancelada');
         window.extractionCancelling = false;
+    }
+    if (data.message?.includes('marcada como desconectada')) {
+        loadSessionsForExtract().catch(error => console.warn('Falha ao atualizar sessões desconectadas:', error));
     }
 });
 

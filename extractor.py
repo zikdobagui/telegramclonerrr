@@ -6,6 +6,7 @@ import os
 import asyncio
 import tempfile
 import logging
+import hashlib
 import sqlite3
 import threading
 import time
@@ -42,6 +43,20 @@ def snapshot_session(source, destination, timeout=30):
     finally:
         original.close()
 
+
+def get_session_auth_key_fingerprint(source):
+    """Return a stable fingerprint for copied Telethon session auth keys."""
+    path = Path(source)
+    if path.suffix != '.session':
+        path = Path(str(path) + '.session')
+    connection = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
+    try:
+        row = connection.execute('SELECT auth_key FROM sessions LIMIT 1').fetchone()
+        auth_key = row[0] if row else None
+        return hashlib.sha256(auth_key).hexdigest() if auth_key else None
+    finally:
+        connection.close()
+
 class MemberExtractor:
     def __init__(self, api_id, api_hash, data_dir=None, members_file=None):
         self.api_id = api_id
@@ -51,10 +66,19 @@ class MemberExtractor:
         self.progress_callback = None
         self.last_error = None
         self.cancel_event = threading.Event()
+        self._active_loop = None
+        self._active_task = None
+        self._active_client = None
 
     def cancel(self):
-        """Request a cooperative stop at the next Telegram request boundary."""
+        """Cancel pending Telegram work and disconnect its client immediately."""
         self.cancel_event.set()
+        loop, task, client = self._active_loop, self._active_task, self._active_client
+        if loop and loop.is_running():
+            if task and not task.done():
+                loop.call_soon_threadsafe(task.cancel)
+            elif client:
+                asyncio.run_coroutine_threadsafe(client.disconnect(), loop)
 
     def _check_cancelled(self):
         if self.cancel_event.is_set():
@@ -100,9 +124,19 @@ class MemberExtractor:
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            result = loop.run_until_complete(self._extract_async(session_info, group_link, filters or {}))
+            task = loop.create_task(self._extract_async(session_info, group_link, filters or {}))
+            self._active_loop = loop
+            self._active_task = task
+            try:
+                result = loop.run_until_complete(task)
+            except asyncio.CancelledError:
+                self.last_error = 'Extração cancelada pelo usuário.'
+                result = []
             return result
         finally:
+            self._active_loop = None
+            self._active_task = None
+            self._active_client = None
             try:
                 if loop is not None:
                     loop.run_until_complete(loop.shutdown_asyncgens())
@@ -114,7 +148,6 @@ class MemberExtractor:
     async def _extract_async(self, session_info, group_link, filters=None):
         """Extração assíncrona"""
         self.last_error = None
-        self.cancel_event.clear()
         filters = filters or {}
         # CORRIGIDO: Usa o caminho completo da sessão se fornecido
         if 'session_path' in session_info:
@@ -138,6 +171,7 @@ class MemberExtractor:
                 self.api_id, 
                 self.api_hash
             )
+            self._active_client = client
             
             await client.connect()
             self._check_cancelled()

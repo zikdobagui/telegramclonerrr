@@ -17,7 +17,7 @@ from functools import lru_cache, wraps
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from session_manager import SessionManager
-from extractor import MemberExtractor
+from extractor import MemberExtractor, get_session_auth_key_fingerprint
 from adder import MemberAdder
 from automation_manager import AutomationManager
 from user_manager import UserManager
@@ -1091,6 +1091,28 @@ def start_extraction_worker(target, username, session_name):
         except Exception:
             set_session_lock('extraction', False, username=username)
             raise
+
+
+def mark_extraction_session_unavailable(username, session_name, reason):
+    """Persist Telegram authorization failures so unavailable sessions are not offered."""
+    try:
+        manager = get_session_manager_instance(username)
+        sessions = manager.load_sessions(force_reload=True)
+        changed = False
+        for item in sessions:
+            if item.get('session_name') != session_name:
+                continue
+            item['active'] = False
+            item['status'] = 'disconnected'
+            item['last_error'] = str(reason)[:500]
+            item['last_error_at'] = datetime.now().isoformat(timespec='seconds')
+            changed = True
+            break
+        if changed:
+            manager.save_sessions()
+            manager.invalidate_cache()
+    except Exception:
+        logging.getLogger(__name__).warning('Não consegui marcar sessão de extração como indisponível', exc_info=True)
 
 
 @socketio.on('cancel_extraction')
@@ -3154,6 +3176,7 @@ def handle_extract_members_list(data):
         return
 
     selected_sessions = []
+    selected_auth_keys = {}
     for index in session_indexes:
         session_info = sessions[index]
         if not session_info.get('active', True):
@@ -3164,6 +3187,22 @@ def handle_extract_members_list(data):
             emit('error', {'message': message})
             emit_extract_log(f'❌ {message}', 'error')
             return
+        session_path = os.path.join(get_user_paths()['sessions_dir'], session_info['session_name'])
+        try:
+            auth_fingerprint = get_session_auth_key_fingerprint(session_path)
+        except Exception as fingerprint_error:
+            emit_extract_log(f'⚠️ Não consegui verificar a chave da sessão {index + 1}: {fingerprint_error}', 'warning')
+            auth_fingerprint = None
+        if auth_fingerprint and auth_fingerprint in selected_auth_keys:
+            original_index = selected_auth_keys[auth_fingerprint]
+            emit_extract_log(
+                f'⛔ As sessões {original_index + 1} e {index + 1} usam a mesma chave Telegram. '
+                'Remova a cópia duplicada da seleção para evitar invalidar a sessão.',
+                'error'
+            )
+            return
+        if auth_fingerprint:
+            selected_auth_keys[auth_fingerprint] = index
         selected_sessions.append((index, session_info))
 
     if not selected_sessions:
@@ -3221,6 +3260,10 @@ def handle_extract_members_list(data):
                 extractor = MemberExtractor(api_id, api_hash, worker_data_dir, worker_members_file)
                 with results_lock:
                     active['extractors'].append(extractor)
+                if cancel_event.is_set():
+                    extractor.cancel()
+                    shutil.rmtree(worker_data_dir, ignore_errors=True)
+                    return
 
                 def progress_callback(log_type, message):
                     emit_extract_log(f'[Grupo {idx}] {message}', log_type)
@@ -3238,9 +3281,18 @@ def handle_extract_members_list(data):
                     update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
                     return
                 if cancel_event.is_set():
+                    shutil.rmtree(worker_data_dir, ignore_errors=True)
                     return
                 if extractor.last_error:
                     emit_extract_log(f'❌ Grupo {idx}/{len(group_links)} falhou: {extractor.last_error}', 'error')
+                    error_code = extractor.last_error.upper()
+                    authorization_failure = any(code in error_code for code in ('AUTH_KEY_UNREGISTERED', 'AUTH_KEY_DUPLICATED', 'SESSION_REVOKED', 'USER_DEACTIVATED', 'SESSION_PASSWORD_NEEDED')) or (
+                        'AUTHORIZATION KEY' in error_code and 'DIFFERENT IP ADDRESSES' in error_code
+                    )
+                    if authorization_failure:
+                        mark_extraction_session_unavailable(current_username, session_info['session_name'], extractor.last_error)
+                        emit_extract_log(f'⛔ Sessão {session_info.get("first_name") or session_info["session_name"]} marcada como desconectada; valide ou substitua essa sessão.', 'error')
+                    shutil.rmtree(worker_data_dir, ignore_errors=True)
                 else:
                     export_file = os.path.join(worker_data_dir, 'members_export.json')
                     group_name = f'Grupo {idx}'
