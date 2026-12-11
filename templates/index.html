@@ -8529,6 +8529,10 @@
             <button type="button" class="btn btn-success" onclick="extractMembersList()">
                 <i class="fas fa-download"></i> Iniciar Extração
             </button>
+            <button type="button" class="btn btn-danger" id="cancel-extraction-btn" onclick="cancelExtraction()" disabled>
+                <i class="fas fa-stop-circle"></i> Cancelar extração
+            </button>
+            <span id="extract-status" class="extract-status" role="status">Pronto para extrair</span>
         </div>
         
         <div id="extract-logs" class="logs workflow-output"></div>

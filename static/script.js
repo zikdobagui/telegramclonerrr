@@ -127,6 +127,10 @@ socket.on('reaction_progress', (data) => {
 
 socket.on('process_update', (data) => {
     loadProcesses();
+    if (data.type === 'extraction' && ['completed', 'error', 'cancelled'].includes(data.status)) {
+        setExtractionState('idle', data.status === 'completed' ? 'Extração concluída' : data.status === 'cancelled' ? 'Extração cancelada' : 'Extração com erro');
+        window.extractionCancelling = false;
+    }
     const activeTab = getActiveTabId();
     if (data.type === 'session_import') {
         const now = Date.now();
@@ -1323,6 +1327,7 @@ function parseExtractGroupList(text) {
 }
 
 function extractMembersList() {
+    if (window.extractionInProgress) return;
     const sessionIndex = parseInt(document.getElementById('extract-session').value);
     const linksText = document.getElementById('extract-group-list').value || '';
     const { groupLinks, invalidLines } = parseExtractGroupList(linksText);
@@ -1348,6 +1353,7 @@ function extractMembersList() {
     }
 
     document.getElementById('extract-logs').innerHTML = '';
+    setExtractionState('running', groupLinks.length === 1 ? 'Extraindo grupo…' : `Extraindo ${groupLinks.length} grupos…`);
     showNotification(
         groupLinks.length === 1
             ? 'Iniciando extração do grupo informado...'
@@ -1361,6 +1367,31 @@ function extractMembersList() {
         group_links: groupLinks,
         filters
     });
+}
+
+function setExtractionState(state, label) {
+    window.extractionInProgress = state === 'running' || state === 'cancelling';
+    const button = document.getElementById('cancel-extraction-btn');
+    const status = document.getElementById('extract-status');
+    if (button) {
+        button.disabled = state !== 'running';
+        button.innerHTML = state === 'cancelling'
+            ? '<i class="fas fa-spinner fa-spin"></i> Cancelando…'
+            : '<i class="fas fa-stop-circle"></i> Cancelar extração';
+    }
+    if (status) {
+        status.textContent = label;
+        status.classList.toggle('is-running', state === 'running');
+        status.classList.toggle('is-cancelling', state === 'cancelling');
+    }
+}
+
+function cancelExtraction() {
+    if (!window.extractionInProgress || window.extractionCancelling) return;
+    window.extractionCancelling = true;
+    setExtractionState('cancelling', 'Cancelamento solicitado…');
+    addLog('extract-logs', '⏹️ Solicitando cancelamento seguro da extração…', 'warning');
+    socket.emit('cancel_extraction');
 }
 
 function updateExtractGroupCount() {
@@ -2365,6 +2396,10 @@ function toggleTaskQueueDetails(taskId) {
 socket.on('extract_log', (data) => {
     console.log('[EXTRACT LOG]', data.message);
     addLog('extract-logs', data.message, data.type);
+    if (data.message?.includes('Extração cancelada')) {
+        setExtractionState('idle', 'Extração cancelada');
+        window.extractionCancelling = false;
+    }
 });
 
 socket.on('add_log', (data) => {
@@ -2462,8 +2497,11 @@ socket.on('progress', (data) => {
 });
 
 socket.on('extraction_complete', (data) => {
+    setExtractionState('idle', `Concluída · ${data.count} registros`);
+    window.extractionCancelling = false;
     if (data.list) {
-        addLog('extract-logs', `✅ Extração por lista: ${data.count} registros em ${(data.files || []).length} arquivos. O total pode incluir membros repetidos entre grupos.`, 'success');
+        const uniqueText = Number.isInteger(data.unique_count) ? ` (${data.unique_count} pessoas únicas)` : '';
+        addLog('extract-logs', `✅ Extração por lista: ${data.count} registros em ${(data.files || []).length} arquivos${uniqueText}.`, 'success');
         addLog('extract-logs', `📋 Para importar todos os grupos neste login, baixe e importe o índice ${data.index_file}. Um arquivo individual importa apenas aquele grupo.`, 'info');
         showNotification('Extração por lista concluída. Baixe o índice em Arquivos extraídos para importar todos os grupos.', 'success');
     } else if (data.split && data.batches > 0) {
@@ -2485,6 +2523,20 @@ socket.on('extraction_complete', (data) => {
         // Extração normal (sem divisão)
         addLog('extract-logs', `✅ Extração completa! ${data.count} membros extraídos`, 'success');
         showNotification(`Extração completa! ${data.count} membros extraídos`, 'success');
+    }
+});
+
+socket.on('process_update', (data) => {
+    if (data.type !== 'extraction') return;
+    if (data.status === 'error') {
+        setExtractionState('idle', 'Extração com erro');
+        window.extractionCancelling = false;
+    } else if (data.status === 'cancelled') {
+        setExtractionState('idle', 'Extração cancelada');
+        window.extractionCancelling = false;
+    } else if (data.status === 'completed') {
+        window.extractionInProgress = false;
+        window.extractionCancelling = false;
     }
 });
 

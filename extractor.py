@@ -50,6 +50,15 @@ class MemberExtractor:
         self.members_file = members_file or MEMBERS_FILE
         self.progress_callback = None
         self.last_error = None
+        self.cancel_event = threading.Event()
+
+    def cancel(self):
+        """Request a cooperative stop at the next Telegram request boundary."""
+        self.cancel_event.set()
+
+    def _check_cancelled(self):
+        if self.cancel_event.is_set():
+            raise InterruptedError('Extração cancelada pelo usuário.')
 
     def _normalize_group_id(self, value):
         """Converte IDs -100... para o ID interno usado pelas entidades."""
@@ -105,6 +114,7 @@ class MemberExtractor:
     async def _extract_async(self, session_info, group_link, filters=None):
         """Extração assíncrona"""
         self.last_error = None
+        self.cancel_event.clear()
         filters = filters or {}
         # CORRIGIDO: Usa o caminho completo da sessão se fornecido
         if 'session_path' in session_info:
@@ -130,6 +140,7 @@ class MemberExtractor:
             )
             
             await client.connect()
+            self._check_cancelled()
             
             # TESTA SE A SESSÃO ESTÁ FUNCIONANDO
             try:
@@ -437,6 +448,7 @@ class MemberExtractor:
                 page = 1
 
                 while True:
+                    self._check_cancelled()
                     if self.progress_callback:
                         self.progress_callback('info', f'📄 Buscando página {page} de membros... (offset {offset})')
 
@@ -453,12 +465,12 @@ class MemberExtractor:
                         )
                     except asyncio.TimeoutError:
                         if self.progress_callback:
-                            self.progress_callback('warning', '⏱️ Telegram demorou demais para responder essa página. Parando com o que já foi coletado.')
-                        break
+                            self.progress_callback('error', '⏱️ Telegram demorou demais para responder; a extração foi interrompida para evitar uma contagem incompleta.')
+                        raise RuntimeError('Tempo limite ao buscar membros; a lista pode estar incompleta. Tente novamente.')
                     except Exception as page_error:
                         if self.progress_callback:
-                            self.progress_callback('warning', f'⚠️ Não consegui buscar a página {page}: {str(page_error)}')
-                        break
+                            self.progress_callback('error', f'⚠️ Falha ao buscar a página {page}: {str(page_error)}')
+                        raise RuntimeError(f'Falha ao buscar a página {page}: {page_error}') from page_error
 
                     users = getattr(participants, 'users', []) or []
                     if not users:
@@ -476,8 +488,9 @@ class MemberExtractor:
 
                     if self.progress_callback:
                         total_hint = getattr(participants, 'count', None)
-                        total_text = f' de ~{total_hint}' if total_hint else ''
-                        self.progress_callback('info', f'📥 Página {page}: +{new_in_page} membros | Total: {count}{total_text}')
+                        total_text = f' / aprox. {total_hint}' if total_hint is not None else ''
+                        percent = f' ({min(100, round(count * 100 / total_hint))}%)' if total_hint else ''
+                        self.progress_callback('info', f'📥 Página {page}: +{new_in_page} novos | Coletados: {count}{total_text}{percent}')
 
                     if len(users) < limit or new_in_page == 0:
                         break
@@ -492,7 +505,7 @@ class MemberExtractor:
                 # Se pegou menos de 10k, já tem todos
                 if len(all_participants) < 10000:
                     if self.progress_callback:
-                        self.progress_callback('success', f'✅ Extração completa! Total: {len(all_participants)} membros')
+                        self.progress_callback('info', f'📊 Coleta encerrada: {len(all_participants)} contas únicas recebidas do Telegram.')
                 else:
                     # Método 2: Busca por letras para pegar membros além dos 10k
                     if self.progress_callback:
@@ -505,6 +518,7 @@ class MemberExtractor:
                         try:
                             query_count = 0
                             async for user in client.iter_participants(group, search=query, limit=None):
+                                self._check_cancelled()
                                 if user.id not in seen_ids:
                                     all_participants.append(user)
                                     seen_ids.add(user.id)
@@ -516,6 +530,8 @@ class MemberExtractor:
                             
                             await asyncio.sleep(0.5)  # Delay entre buscas
                             
+                        except InterruptedError:
+                            raise
                         except Exception as search_error:
                             # Ignora erros em buscas específicas
                             pass
@@ -524,10 +540,12 @@ class MemberExtractor:
                         self.progress_callback('success', f'✅ Extração completa! Total: {len(all_participants)} membros')
                     
             except Exception as e:
+                if isinstance(e, InterruptedError) or self.cancel_event.is_set():
+                    raise InterruptedError('Extração cancelada pelo usuário.')
                 if self.progress_callback:
                     self.progress_callback('error', f'❌ Erro durante extração: {str(e)}')
                     self.progress_callback('info', f'ℹ️ Membros extraídos até o erro: {len(all_participants)}')
-                # Continua com os membros que conseguiu extrair
+                raise RuntimeError(f'Extração incompleta: {e}') from e
             
             # Salva pessoas reais, incluindo administradores e dono.
             members_data = []
@@ -717,6 +735,9 @@ class MemberExtractor:
             batch_count = 1
         
         total = len(members)
+        if total == 0:
+            return []
+        batch_count = min(int(batch_count), total)
         batch_size = total // batch_count
         remainder = total % batch_count
         
@@ -764,7 +785,7 @@ class MemberExtractor:
                 'extracted_by_user_id': batch[0].get('extracted_by_user_id') if batch else None,
                 'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'batch_number': i,
-                'total_batches': batch_count,
+                'total_batches': len(batches),
                 'batch_size': len(batch),
                 'total_members_extracted': len(members),
                 'members': batch
@@ -789,7 +810,7 @@ class MemberExtractor:
             'source_group_link': group_link,
             'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'total_members': len(members),
-            'total_batches': batch_count,
+            'total_batches': len(created_files),
             'batches': created_files
         }
         

@@ -51,6 +51,10 @@ body #extract .extract-filter-option {display:flex;align-items:center;gap:10px;m
 body #extract input[type=checkbox] {width:16px;height:16px;flex-shrink:0;accent-color:#6b9bff;}
 body #extract .workflow-actions {display:flex;flex-wrap:wrap;gap:12px;padding-top:4px;}
 body #extract .workflow-actions .btn {min-height:44px;border-radius:8px;font-size:13px;}
+body #extract #cancel-extraction-btn:disabled {opacity:.48;cursor:not-allowed;}
+body #extract .extract-status {align-self:center;color:#a4adbf;font-size:13px;}
+body #extract .extract-status.is-running {color:#8ab4ff;}
+body #extract .extract-status.is-cancelling {color:#f6c177;}
 body #extract .workflow-output {margin:0!important;border-radius:10px;background:#0c1018!important;color:#cbd5e1;border:1px solid #ffffff14!important;}
 body #extract #extract-logs:empty {display:none;}
 body #extract :is(input,textarea,button,summary):focus-visible {outline:2px solid #6b9bff;outline-offset:3px;}

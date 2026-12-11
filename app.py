@@ -435,7 +435,7 @@ def infer_source_group_from_exports(paths, members):
     return best_source
 
 def find_latest_pending_members_export(paths):
-    """Procura o arquivo extraído mais recente que ainda tenha membros pendentes."""
+    """Retorna o export mais recente, reunindo todos os seus lotes."""
     import glob
     patterns = [
         os.path.join(paths['data_dir'], 'members_export_grupo_*.json'),
@@ -446,8 +446,32 @@ def find_latest_pending_members_export(paths):
     for pattern in patterns:
         candidates.extend(glob.glob(pattern))
 
-    for file_path in sorted(set(candidates), key=lambda path: os.path.getmtime(path), reverse=True):
+    def extraction_timestamp(path):
+        name = os.path.basename(path)
+        for pattern in (r'_lote_\d+_de_\d+_(\d{8}_\d{6})\.json$', r'_((?:\d{8}_\d{6}))\.json$'):
+            match = re.search(pattern, name)
+            if match:
+                return match.group(1)
+        return None
+
+    ordered = sorted(set(candidates), key=lambda path: (extraction_timestamp(path) or '', os.path.getmtime(path)), reverse=True)
+    for file_path in ordered:
         try:
+            basename = os.path.basename(file_path)
+            match = re.match(r'^members_export_lote_(\d+)_de_(\d+)_(\d{8}_\d{6})\.json$', basename)
+            if match:
+                total_batches, timestamp = int(match.group(2)), match.group(3)
+                batch_paths = sorted(
+                    glob.glob(os.path.join(paths['data_dir'], f'members_export_lote_*_de_{total_batches}_{timestamp}.json')),
+                    key=lambda path: int(re.search(r'_lote_(\d+)_', os.path.basename(path)).group(1))
+                )
+                all_members = []
+                for batch_path in batch_paths:
+                    all_members.extend(load_members_from_file(batch_path))
+                members = deduplicate_members(all_members)
+                pending = [member for member in members if not member.get('added', False)]
+                if pending:
+                    return file_path, members, pending
             members = load_members_from_file(file_path)
             pending = [member for member in members if not member.get('added', False)]
             if pending:
@@ -456,6 +480,23 @@ def find_latest_pending_members_export(paths):
             continue
 
     return None, [], []
+
+
+def deduplicate_members(members):
+    unique, seen = [], set()
+    for member in members:
+        if not isinstance(member, dict):
+            continue
+        member_id = member.get('id')
+        key = str(member_id) if member_id is not None else None
+        if key is not None and key in seen:
+            continue
+        if key is not None:
+            seen.add(key)
+        item = dict(member)
+        item.setdefault('added', False)
+        unique.append(item)
+    return unique
 
 def load_group_factory_data(paths=None):
     paths = paths or get_user_paths()
@@ -1033,6 +1074,8 @@ def create_session_lock_state():
 # Sistema de bloqueio de sessões separado por usuário
 session_locks_by_user = {}
 extraction_start_guard = threading.Lock()
+active_extractions = {}
+active_extractions_lock = threading.Lock()
 
 
 def start_extraction_worker(target, username, session_name):
@@ -1043,11 +1086,26 @@ def start_extraction_worker(target, username, session_name):
             raise ValueError(message)
         set_session_lock('extraction', True, username=username, session_names=[session_name])
         try:
-            worker = threading.Thread(target=target)
+            worker = threading.Thread(target=target, daemon=True)
             worker.start()
         except Exception:
             set_session_lock('extraction', False, username=username)
             raise
+
+
+@socketio.on('cancel_extraction')
+def handle_cancel_extraction():
+    username = get_current_username()
+    with active_extractions_lock:
+        active = active_extractions.get(username or '_anonymous')
+        if active:
+            active['cancel'].set()
+            for extractor in active.get('extractors', []):
+                extractor.cancel()
+    if active:
+        emit_extract_log('⏹️ Cancelamento solicitado. A extração será encerrada com segurança.', 'warning')
+    else:
+        emit_extract_log('ℹ️ Não há extração ativa para cancelar.', 'info')
 
 def get_user_lock_state(username=None):
     username = get_current_username(username) or '_anonymous'
@@ -2928,7 +2986,10 @@ def handle_extract_members(data):
     
     session_index = data['session_index']
     group_link = data['group_link']
-    split_batches = data.get('split_batches', 0)  # Número de lotes para dividir (0 = não dividir)
+    try:
+        split_batches = max(0, min(500, int(data.get('split_batches', 0) or 0)))
+    except (TypeError, ValueError):
+        split_batches = 0
     extraction_filters = data.get('filters') or {}
     
     session_index = int(session_index)
@@ -2964,13 +3025,21 @@ def handle_extract_members(data):
 
     def extract():
         thread_context.username = current_username
+        cancel_event = threading.Event()
+        active = {'cancel': cancel_event, 'extractors': []}
+        active_key = current_username or '_anonymous'
+        with active_extractions_lock:
+            active_extractions[active_key] = active
         
         try:
             extractor = MemberExtractor(api_id, api_hash, paths['data_dir'], paths['members_file'])
+            active['extractors'].append(extractor)
             
             # Define callback para progresso em tempo real - USA LOGS DE EXTRAÇÃO
             def progress_callback(log_type, message):
                 emit_extract_log(message, log_type)
+                if cancel_event.is_set():
+                    extractor.cancel()
             
             extractor.set_progress_callback(progress_callback)
             
@@ -2980,11 +3049,17 @@ def handle_extract_members(data):
                 emit_extract_log('ℹ️ Se a sessão não estiver no grupo privado, o Telegram não libera access_hash dos membros.', 'warning')
             update_process(process_id, username=current_username, current=0, message='Extraindo membros...', detail=group_link)
             members = extractor.extract_members(session_info, group_link, extraction_filters)
+            if cancel_event.is_set():
+                raise InterruptedError('Extração cancelada pelo usuário.')
             if extractor.last_error:
                 raise RuntimeError(extractor.last_error)
+            pending = [member for member in members if not member.get('added', False)]
+            if not pending:
+                raise RuntimeError('Nenhum membro pendente disponível para importar.')
             
             # Se deve dividir em lotes
             if split_batches > 1 and len(members) > 0:
+                split_batches = min(split_batches, len(members))
                 emit_extract_log(f'📦 Dividindo {len(members)} membros em {split_batches} lotes...', 'info')
                 
                 # Pega o nome do grupo do último export
@@ -3015,14 +3090,14 @@ def handle_extract_members(data):
                 emit_extract_log(f'💾 Arquivos salvos em: data/', 'success')
                 
                 emit_to_user('extraction_complete', {
-                    'count': len(members),
+                    'count': len(pending),
                     'split': True,
                     'batches': len(created_files),
                     'files': created_files
                 }, current_username)
             else:
                 emit_to_user('extraction_complete', {
-                    'count': len(members),
+                    'count': len(pending),
                     'split': False
                 }, current_username)
             finish_process(
@@ -3032,9 +3107,13 @@ def handle_extract_members(data):
                 message=f'Extração concluída: {len(members)} membro(s).'
             )
         except Exception as e:
-            finish_process(process_id, username=current_username, status='error', message=f'Erro na extração: {str(e)}')
-            raise
+            cancelled = cancel_event.is_set() or isinstance(e, InterruptedError)
+            emit_extract_log('⏹️ Extração cancelada pelo usuário.' if cancelled else f'❌ Falha na extração: {e}', 'warning' if cancelled else 'error')
+            finish_process(process_id, username=current_username, status='cancelled' if cancelled else 'error', message='Extração cancelada.' if cancelled else f'Erro na extração: {str(e)}')
         finally:
+            with active_extractions_lock:
+                if active_extractions.get(active_key) is active:
+                    active_extractions.pop(active_key, None)
             # Libera extração
             set_session_lock('extraction', False, username=current_username)
     
@@ -3096,6 +3175,11 @@ def handle_extract_members_list(data):
         created_files = []
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         temp_members_file = os.path.join(paths['data_dir'], f'members_extract_list_tmp_{current_username or "user"}.json')
+        cancel_event = threading.Event()
+        active = {'cancel': cancel_event, 'extractors': []}
+        active_key = current_username or '_anonymous'
+        with active_extractions_lock:
+            active_extractions[active_key] = active
 
         try:
             emit_extract_log(f'🚀 Iniciando extração por lista: {len(group_links)} grupo(s)', 'info')
@@ -3103,6 +3187,8 @@ def handle_extract_members_list(data):
                 emit_extract_log('🔐 Modo ID privado ativo para a lista: cada ID será buscado nos diálogos da sessão selecionada.', 'info')
 
             for idx, group_link in enumerate(group_links, 1):
+                if cancel_event.is_set():
+                    raise InterruptedError('Extração cancelada pelo usuário.')
                 update_process(
                     process_id,
                     username=current_username,
@@ -3115,12 +3201,17 @@ def handle_extract_members_list(data):
                 emit_extract_log(f'📌 Grupo {idx}/{len(group_links)}: {group_link}', 'info')
 
                 extractor = MemberExtractor(api_id, api_hash, paths['data_dir'], temp_members_file)
+                active['extractors'].append(extractor)
 
                 def progress_callback(log_type, message):
                     emit_extract_log(message, log_type)
+                    if cancel_event.is_set():
+                        extractor.cancel()
 
                 extractor.set_progress_callback(progress_callback)
                 members = extractor.extract_members(session_info, group_link, extraction_filters)
+                if cancel_event.is_set():
+                    raise InterruptedError('Extração cancelada pelo usuário.')
 
                 if extractor.last_error:
                     emit_extract_log(
@@ -3182,6 +3273,9 @@ def handle_extract_members_list(data):
             if not created_files:
                 raise RuntimeError('Nenhum grupo da lista foi extraido com sucesso')
 
+            if cancel_event.is_set():
+                raise InterruptedError('Extração cancelada pelo usuário.')
+
             index_filename = f'members_export_lista_index_{timestamp}.json'
             index_path = os.path.join(paths['data_dir'], index_filename)
             with open(index_path, 'w', encoding='utf-8') as f:
@@ -3193,10 +3287,17 @@ def handle_extract_members_list(data):
                 }, f, indent=4, ensure_ascii=False)
 
             emit_extract_log(f'✅ Extração por lista finalizada: {len(created_files)} arquivo(s)', 'success')
+            unique_members = deduplicate_members([
+                member
+                for item in created_files
+                for member in load_members_from_file(os.path.join(paths['data_dir'], item['filename']))
+            ])
+            emit_extract_log(f'📊 Total salvo: {sum(item["total_members"] for item in created_files)} registros em {len(created_files)} grupo(s), {len(unique_members)} pessoas únicas.', 'success')
             emit_extract_log(f'📋 Índice criado: {index_filename}', 'success')
             emit_to_user('extraction_complete', {
                 'count': sum(item['total_members'] for item in created_files),
                 'list': True,
+                'unique_count': len(unique_members),
                 'files': created_files,
                 'index_file': index_filename
             }, current_username)
@@ -3207,9 +3308,13 @@ def handle_extract_members_list(data):
                 message=f'Extração concluída: {sum(item["total_members"] for item in created_files)} membro(s).'
             )
         except Exception as e:
-            finish_process(process_id, username=current_username, status='error', message=f'Erro na extração: {str(e)}')
-            raise
+            cancelled = cancel_event.is_set() or isinstance(e, InterruptedError)
+            emit_extract_log('⏹️ Extração cancelada pelo usuário.' if cancelled else f'❌ Falha na extração: {e}', 'warning' if cancelled else 'error')
+            finish_process(process_id, username=current_username, status='cancelled' if cancelled else 'error', message='Extração cancelada.' if cancelled else f'Erro na extração: {str(e)}')
         finally:
+            with active_extractions_lock:
+                if active_extractions.get(active_key) is active:
+                    active_extractions.pop(active_key, None)
             set_session_lock('extraction', False, username=current_username)
             try:
                 if os.path.exists(temp_members_file):
