@@ -793,7 +793,7 @@ class MemberExtractor:
         
         return batches
     
-    def export_batches_to_files(self, members, group_name, batch_count, group_link=None):
+    def export_batches_to_files(self, members, group_name, batch_count, group_link=None, *, timestamp=None, mixed_sources=False):
         """
         Exporta membros divididos em múltiplos arquivos
         
@@ -815,15 +815,16 @@ class MemberExtractor:
         batches = self.split_members_into_batches(members, batch_count)
         
         created_files = []
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = timestamp or datetime.now().strftime('%Y%m%d_%H%M%S')
+        batch_count = len(batches)
         
         for i, batch in enumerate(batches, 1):
             export_data = {
                 'group_name': group_name,
                 'source_group_link': group_link,
-                'source_group_id': batch[0].get('source_group_id') if batch else None,
-                'source_group_access_hash': batch[0].get('source_group_access_hash') if batch else None,
-                'extracted_by_user_id': batch[0].get('extracted_by_user_id') if batch else None,
+                'source_group_id': batch[0].get('source_group_id') if batch and not mixed_sources else None,
+                'source_group_access_hash': batch[0].get('source_group_access_hash') if batch and not mixed_sources else None,
+                'extracted_by_user_id': batch[0].get('extracted_by_user_id') if batch and not mixed_sources else None,
                 'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'batch_number': i,
                 'total_batches': len(batches),

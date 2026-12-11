@@ -1431,6 +1431,7 @@ async function extractMembersList() {
     socket.emit('extract_members_list', {
         session_indexes: confirmed,
         group_links: groupLinks,
+        split_batches: Number(document.getElementById('split-batches')?.value || 0),
         filters
     });
 }
@@ -1501,6 +1502,9 @@ async function listBatchFiles() {
                             ${extraction.total_groups} grupo(s) · ${extraction.total_members || 0} registros no total (pode haver membros repetidos entre grupos). Importe o índice neste login para carregar todos os arquivos; um arquivo de grupo contém apenas os membros daquele grupo.
                         </p>
                         ${extraction.index_file ? `
+                            <a class="btn btn-success" href="/api/members/archive/grupos/${encodeURIComponent(extraction.timestamp)}">
+                                <i class="fas fa-download"></i> Baixar todos os grupos (.zip)
+                            </a>
                             <button class="btn btn-primary" onclick="downloadBatchFile('${extraction.index_file}')" style="width: 100%; margin-bottom: 12px;">
                                 <i class="fas fa-file-alt"></i> Baixar índice para importar todos os grupos
                             </button>
@@ -1548,9 +1552,9 @@ async function listBatchFiles() {
                 // Botão para baixar todos
                 html += `
                     <div style="margin-bottom: 15px;">
-                        <button class="btn btn-success" onclick="downloadAllBatches('${timestamp}')" style="width: 100%;">
-                            <i class="fas fa-download"></i> Baixar Todos os Lotes (${extraction.batches.length} arquivos)
-                        </button>
+                        <a class="btn btn-success" href="/api/members/archive/lotes/${encodeURIComponent(timestamp)}" style="width: 100%;">
+                            <i class="fas fa-download"></i> Baixar todos os lotes (.zip)
+                        </a>
                     </div>
                 `;
                 
@@ -1560,7 +1564,7 @@ async function listBatchFiles() {
                 extraction.batches.forEach(batch => {
                     html += `
                         <button class="btn btn-info" onclick="downloadBatchFile('${batch.filename}')" style="font-size: 12px;">
-                            <i class="fas fa-file-download"></i> Lote ${batch.batch_number}/${batch.total_batches}
+                            <i class="fas fa-file-download"></i> Baixar lote ${batch.batch_number}/${batch.total_batches}
                             <br><small>(${batch.size_mb} MB)</small>
                         </button>
                     `;
@@ -1585,38 +1589,6 @@ async function listBatchFiles() {
 function downloadBatchFile(filename) {
     window.location.href = `/api/members/batch/${filename}`;
     showNotification(`Baixando: ${filename}`, 'info', 2000);
-}
-
-// Baixar todos os lotes de uma extração
-async function downloadAllBatches(timestamp) {
-    try {
-        const response = await fetch('/api/members/batches');
-        const data = await response.json();
-        
-        if (data.success) {
-            const extraction = data.extractions.find(e => e.timestamp === timestamp);
-            
-            if (extraction) {
-                showNotification(`Iniciando download de ${extraction.batches.length} arquivos...`, 'info');
-                
-                // Baixa o índice primeiro
-                if (extraction.index_file) {
-                    downloadBatchFile(extraction.index_file);
-                    await new Promise(resolve => setTimeout(resolve, 500));
-                }
-                
-                // Baixa cada lote com delay
-                for (const batch of extraction.batches) {
-                    downloadBatchFile(batch.filename);
-                    await new Promise(resolve => setTimeout(resolve, 500)); // Delay de 500ms entre downloads
-                }
-                
-                showNotification(`Download de ${extraction.batches.length} arquivos iniciado!`, 'success');
-            }
-        }
-    } catch (error) {
-        showNotification(`Erro ao baixar lotes: ${error.message}`, 'error');
-    }
 }
 
 // Adição

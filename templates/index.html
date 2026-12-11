@@ -8485,7 +8485,7 @@
             <label for="split-batches">Dividir em lotes</label>
             <p class="info">
                 <i class="fas fa-info-circle"></i> 
-                Divida os membros extraídos em múltiplos arquivos. Exemplo: 5000 membros ÷ 10 lotes = 500 membros por arquivo.
+                Divida os membros únicos em arquivos JSON. Você pode baixar cada lote ou todos juntos em um ZIP.
                 <br>Deixe em 0 ou 1 para não dividir.
             </p>
             <input type="number" id="split-batches" placeholder="Ex: 10 (divide em 10 arquivos)" min="0" value="0">
@@ -8541,7 +8541,7 @@
             <h3>Arquivos extraídos</h3>
             <div class="workflow-actions">
                 <button type="button" class="btn btn-secondary" onclick="downloadExport()">Baixar exportação completa</button>
-                <button type="button" class="btn btn-secondary" onclick="listBatchFiles()">Ver lotes criados</button>
+                <button type="button" class="btn btn-secondary" onclick="listBatchFiles()">Baixar lotes e arquivos por grupo</button>
             </div>
         </div>
         

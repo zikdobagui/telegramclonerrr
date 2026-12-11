@@ -3025,6 +3025,34 @@ def download_batch_file(filename):
     else:
         return jsonify({'error': 'Arquivo não encontrado'}), 404
 
+@app.get('/api/members/archive/<kind>/<timestamp>')
+@login_required
+def download_extraction_archive(kind, timestamp):
+    from pathlib import Path
+    from zipfile import ZipFile, ZIP_DEFLATED
+    from flask import send_file
+
+    prefixes = {'lotes': 'members_export_lote_', 'grupos': 'members_export_grupo_'}
+    if kind not in prefixes or not re.fullmatch(r'\d{8}_\d{6}', timestamp):
+        return jsonify(error='Exportação inválida'), 400
+    directory = Path(get_user_paths()['data_dir'])
+    files = sorted(path for path in directory.glob(f'{prefixes[kind]}*_{timestamp}.json')
+                   if path.is_file() and not path.is_symlink())
+    if not files:
+        return jsonify(error='Nenhum arquivo encontrado para esta exportação'), 404
+    archive = tempfile.TemporaryFile()
+    try:
+        with ZipFile(archive, 'w', ZIP_DEFLATED) as output:
+            for path in files:
+                output.write(path, path.name)
+        archive.seek(0)
+        return send_file(archive, mimetype='application/zip', as_attachment=True,
+                         download_name=f'{kind}_{timestamp}.zip')
+    except Exception:
+        archive.close()
+        raise
+
+
 def make_safe_export_name(value, fallback='grupo'):
     import re
     text = str(value or fallback).strip()
@@ -3212,6 +3240,11 @@ def handle_extract_members_list(data):
         session_indexes = [session_indexes]
     group_links = [str(link).strip() for link in data.get('group_links', []) if str(link).strip()]
     extraction_filters = data.get('filters') or {}
+    try:
+        split_batches = max(0, min(500, int(data.get('split_batches') or 0)))
+    except (TypeError, ValueError):
+        reject_extraction('Informe uma quantidade válida de lotes.')
+        return
 
     if not session_indexes or not group_links:
         reject_extraction('Selecione ao menos uma sessão e informe os links')
@@ -3435,6 +3468,15 @@ def handle_extract_members_list(data):
                 for member in load_members_from_file(os.path.join(paths['data_dir'], item['filename']))
             ])
             unique_count = len(unique_members)
+            if split_batches > 1:
+                if cancel_event.is_set():
+                    raise InterruptedError('Extração cancelada pelo usuário.')
+                exporter = MemberExtractor(api_id, api_hash, paths['data_dir'])
+                batch_files, _ = exporter.export_batches_to_files(
+                    unique_members, 'Extração por lista', split_batches,
+                    timestamp=timestamp, mixed_sources=True
+                )
+                emit_extract_log(f'{len(batch_files)} lotes de membros únicos disponíveis em Arquivos extraídos.', 'success')
             repeated_records = max(0, total_records - unique_count)
             emit_extract_log(f'✅ PROCESSO FINALIZADO · {len(created_files)} de {len(group_links)} grupos concluídos.', 'success')
             emit_extract_log(f'👥 {total_records:,} registros somados entre grupos.'.replace(',', '.'), 'success')
