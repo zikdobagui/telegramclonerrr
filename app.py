@@ -3182,6 +3182,7 @@ def handle_extract_members_list(data):
         username=current_username,
         detail=f'{len(group_links)} grupo(s), {len(selected_sessions)} sessão(ões)'
     )
+    reserved_names = [info['session_name'] for _, info in selected_sessions]
 
     def extract_list():
         from datetime import datetime
@@ -3192,14 +3193,9 @@ def handle_extract_members_list(data):
         cancel_event = threading.Event()
         active = {'cancel': cancel_event, 'extractors': []}
         active_key = current_username or '_anonymous'
-        reserved_names = [info['session_name'] for _, info in selected_sessions]
         extraction_reserved = True
         try:
-            with extraction_start_guard:
-                for session_name in reserved_names:
-                    allowed, message = check_session_lock('extraction', username=current_username, session_name=session_name)
-                    if not allowed:
-                        raise ValueError(message)
+            with active_extractions_lock:
                 active_extractions[active_key] = active
 
             emit_extract_log(f'🚀 Iniciando extração por lista: {len(group_links)} grupo(s), usando {min(len(selected_sessions), len(group_links))} sessão(ões) em paralelo.', 'info')
