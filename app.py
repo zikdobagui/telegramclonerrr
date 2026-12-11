@@ -3147,9 +3147,12 @@ def handle_extract_members(data):
 
 @socketio.on('extract_members_list')
 def handle_extract_members_list(data):
+    def reject_extraction(message):
+        emit('extraction_rejected', {'message': message})
+
     api_id, api_hash = get_next_api()
     if not api_id:
-        emit('error', {'message': 'Configure a API primeiro!'})
+        reject_extraction('Configure a API primeiro!')
         return
 
 
@@ -3162,17 +3165,17 @@ def handle_extract_members_list(data):
     extraction_filters = data.get('filters') or {}
 
     if not session_indexes or not group_links:
-        emit('error', {'message': 'Selecione ao menos uma sessão e informe os links'})
+        reject_extraction('Selecione ao menos uma sessão e informe os links')
         return
 
     try:
         session_indexes = list(dict.fromkeys(int(index) for index in session_indexes if index is not None))
     except (TypeError, ValueError):
-        emit('error', {'message': 'Seleção de sessões inválida'})
+        reject_extraction('Seleção de sessões inválida')
         return
     sessions = session_manager.load_sessions()
     if any(index < 0 or index >= len(sessions) for index in session_indexes):
-        emit('error', {'message': 'Uma ou mais sessões selecionadas são inválidas'})
+        reject_extraction('Uma ou mais sessões selecionadas são inválidas')
         return
 
     selected_sessions = []
@@ -3180,12 +3183,17 @@ def handle_extract_members_list(data):
     for index in session_indexes:
         session_info = sessions[index]
         if not session_info.get('active', True):
-            emit_extract_log(f'❌ Sessão {index + 1} está indisponível.', 'error')
+            reject_extraction(f'Sessão {index + 1} está desconectada ou indisponível.')
             return
         can_extract, message = check_session_lock('extraction', session_name=session_info['session_name'])
         if not can_extract:
-            emit('error', {'message': message})
-            emit_extract_log(f'❌ {message}', 'error')
+            if 'em uso pela tarefa de grupos' in message.lower():
+                emit_extract_log(
+                    f'⚠️ Sessão {session_info.get("first_name") or session_info["session_name"]} ignorada: já está em uso por uma tarefa de grupos.',
+                    'warning'
+                )
+                continue
+            reject_extraction(message)
             return
         session_path = os.path.join(get_user_paths()['sessions_dir'], session_info['session_name'])
         try:
@@ -3195,18 +3203,14 @@ def handle_extract_members_list(data):
             auth_fingerprint = None
         if auth_fingerprint and auth_fingerprint in selected_auth_keys:
             original_index = selected_auth_keys[auth_fingerprint]
-            emit_extract_log(
-                f'⛔ As sessões {original_index + 1} e {index + 1} usam a mesma chave Telegram. '
-                'Remova a cópia duplicada da seleção para evitar invalidar a sessão.',
-                'error'
-            )
+            reject_extraction(f'As sessões {original_index + 1} e {index + 1} usam a mesma chave Telegram. Remova a cópia duplicada da seleção.')
             return
         if auth_fingerprint:
             selected_auth_keys[auth_fingerprint] = index
         selected_sessions.append((index, session_info))
 
     if not selected_sessions:
-        emit_extract_log('❌ Selecione pelo menos uma sessão disponível.', 'error')
+        reject_extraction('Nenhuma das sessões selecionadas está livre. Libere uma sessão ou pause a tarefa que está usando essas contas.')
         return
     current_username = session.get('username')
     paths = get_user_paths()
@@ -3420,12 +3424,19 @@ def handle_extract_members_list(data):
             for session_name in reserved_names:
                 allowed, message = check_session_lock('extraction', username=current_username, session_name=session_name)
                 if not allowed:
-                    raise ValueError(message)
+                    reject_extraction(message)
+                    finish_process(process_id, username=current_username, status='error', message=message)
+                    return
             set_session_lock('extraction', True, username=current_username, session_names=reserved_names)
             worker = threading.Thread(target=extract_list, daemon=True)
             worker.start()
+        emit('extraction_started', {
+            'groups': len(group_links),
+            'sessions': min(len(selected_sessions), len(group_links))
+        })
     except Exception as error:
-        emit('error', {'message': str(error)})
+        set_session_lock('extraction', False, username=current_username)
+        reject_extraction(str(error))
         finish_process(process_id, username=current_username, status='error', message=str(error))
 
 @socketio.on('add_members')
@@ -5087,6 +5098,23 @@ def get_blocked_sessions():
                 'task_id': task.get('id'),
                 'status': task_status,
                 'group_link': task.get('group_link', '')
+            }
+    current_username = get_current_username()
+    operation_locks = get_user_lock_state(current_username)
+    campaign_names = set(operation_locks.get('group_campaign_sessions') or [])
+    campaign_names.update(operation_locks.get('extraction_sessions') or [])
+    campaign_names.update(operation_locks.get('addition_sessions') or [])
+    local_manager = get_session_manager_instance(current_username)
+    local_sessions = local_manager.load_sessions(force_reload=True)
+    for index, item in enumerate(local_sessions):
+        if item.get('session_name') in campaign_names:
+            if index not in blocked:
+                blocked.append(index)
+            session_task_map[str(index)] = {
+                'task_id': None,
+                'status': 'active',
+                'group_link': '',
+                'source': 'operação em andamento'
             }
     return jsonify({
         'success': True,

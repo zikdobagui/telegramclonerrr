@@ -1196,15 +1196,19 @@ async function loadSessionsForExtract() {
         const taskInfo = sessionTaskMap[String(originalIndex)] || null;
         const isBlocked = blockedSessions.includes(originalIndex);
         const isReserved = reservedSessions.includes(originalIndex);
+        const isOperationLocked = taskInfo?.source === 'operação em andamento';
         const isFlood = session.status === 'flood';
         const sessionStatus = String(session.status || 'active').toLowerCase();
-        const disabled = session.active === false || ['disconnected', 'unauthorized', 'invalid', 'auth_key_duplicated'].includes(sessionStatus);
+        const disconnected = session.active === false || ['disconnected', 'unauthorized', 'invalid', 'auth_key_duplicated'].includes(sessionStatus);
+        const disabled = disconnected || isOperationLocked;
         
         const displayName = session.first_name || session.name || session.phone || session.session_name || `Sessão ${originalIndex + 1}`;
         const username = session.username ? `@${session.username}` : (session.phone || session.session_name || '');
         let label = username ? `${displayName} (${username})` : displayName;
-        if (disabled) {
+        if (disconnected) {
             label += ' · DESCONECTADA';
+        } else if (isOperationLocked) {
+            label += ' · EM USO';
         } else if (isBlocked) {
             label += ` · EM TAREFA #${taskInfo?.task_id || ''}`.trim();
         } else if (isReserved) {
@@ -1228,6 +1232,8 @@ async function loadSessionsForExtract() {
             disabled,
             isBlocked,
             isReserved,
+            isOperationLocked,
+            disconnected,
             inTask: isBlocked || isReserved,
             isFlood,
             taskInfo
@@ -1251,8 +1257,9 @@ function renderExtractSessionList(filterText = '') {
     } else {
         list.innerHTML = visibleRows.map(row => {
             const selected = selectedExtractSessionIndexes.has(String(row.index));
-            let status = row.disabled ? (row.sessionStatusLabel || 'Desconectada') : 'Livre';
-            if (row.disabled) status = 'Desconectada';
+            let status = row.disconnected ? 'Desconectada' : row.isOperationLocked ? 'Em uso' : 'Livre';
+            if (row.disconnected) status = 'Desconectada';
+            else if (row.isOperationLocked) status = 'Em uso';
             else if (row.isBlocked) status = `Em tarefa #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isReserved) status = `${row.taskInfo?.status === 'paused' ? 'Tarefa pausada' : 'Reservada'} #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isFlood) status = 'Flood liberado';
@@ -1284,7 +1291,7 @@ function selectExtractSession(index, checked) {
     const row = extractSessionRows.find(item => String(item.index) === String(index));
     if (!row) return;
     if (row.disabled) {
-        showNotification('Esta sessão está desconectada. Valide ou substitua a sessão antes de extrair.', 'warning');
+        showNotification(row.disconnected ? 'Esta sessão está desconectada. Valide ou substitua a sessão antes de extrair.' : 'Esta sessão já está em uso por outra operação.', 'warning');
         return;
     }
     if (checked) selectedExtractSessionIndexes.add(String(index));
@@ -1361,7 +1368,8 @@ function extractMembersList() {
     }
 
     document.getElementById('extract-logs').innerHTML = '';
-    setExtractionState('running', groupLinks.length === 1 ? 'Extraindo grupo…' : `Extraindo ${groupLinks.length} grupos…`);
+    window.extractionStartPending = true;
+    setExtractionState('starting', 'Validando sessões selecionadas…');
     showNotification(
         groupLinks.length === 1
             ? 'Iniciando extração do grupo informado...'
@@ -1378,8 +1386,9 @@ function extractMembersList() {
 }
 
 function setExtractionState(state, label) {
-    window.extractionInProgress = state === 'running' || state === 'cancelling';
+    window.extractionInProgress = ['starting', 'running', 'cancelling'].includes(state);
     const button = document.getElementById('cancel-extraction-btn');
+    const startButton = document.getElementById('extract-start-btn');
     const status = document.getElementById('extract-status');
     if (button) {
         button.disabled = state !== 'running';
@@ -1387,6 +1396,7 @@ function setExtractionState(state, label) {
             ? '<i class="fas fa-spinner fa-spin"></i> Cancelando…'
             : '<i class="fas fa-stop-circle"></i> Cancelar extração';
     }
+    if (startButton) startButton.disabled = window.extractionInProgress;
     if (status) {
         status.textContent = label;
         status.classList.toggle('is-running', state === 'running');
@@ -2413,6 +2423,18 @@ socket.on('extract_log', (data) => {
     }
 });
 
+socket.on('extraction_started', (data) => {
+    window.extractionStartPending = false;
+    setExtractionState('running', `Extraindo ${data.groups} grupos com ${data.sessions} sessões…`);
+});
+
+socket.on('extraction_rejected', (data) => {
+    window.extractionStartPending = false;
+    setExtractionState('idle', 'Extração não iniciada');
+    addLog('extract-logs', `⛔ Extração não iniciada: ${data.message}`, 'error');
+    showNotification(data.message || 'Não foi possível iniciar a extração.', 'error');
+});
+
 socket.on('add_log', (data) => {
     console.log('[ADD LOG]', data.message);
     addLog('add-logs', data.message, data.type);
@@ -2567,6 +2589,10 @@ socket.on('round_complete', (data) => {
 });
 
 socket.on('error', (data) => {
+    if (window.extractionStartPending) {
+        window.extractionStartPending = false;
+        setExtractionState('idle', 'Extração não iniciada');
+    }
     showNotification(data.message, 'error');
 });
 
