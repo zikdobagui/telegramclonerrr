@@ -1171,6 +1171,7 @@ async function removeAllSessions() {
 }
 
 let extractSessionRows = [];
+let selectedExtractSessionIndexes = new Set();
 
 // Extração
 async function loadSessionsForExtract() {
@@ -1187,6 +1188,7 @@ async function loadSessionsForExtract() {
     const select = document.getElementById('extract-session');
     select.innerHTML = '<option value="">Selecione...</option>';
     extractSessionRows = [];
+    selectedExtractSessionIndexes = new Set();
     
     data.sessions
         .map((session, originalIndex) => ({session, originalIndex}))
@@ -1246,7 +1248,7 @@ function renderExtractSessionList(filterText = '') {
         list.innerHTML = '<p style="color:#94a3b8;margin:0;">Nenhuma sessão encontrada.</p>';
     } else {
         list.innerHTML = visibleRows.map(row => {
-            const selected = String(select.value) === String(row.index);
+            const selected = selectedExtractSessionIndexes.has(String(row.index));
             let status = 'Livre';
             if (row.isBlocked) status = `Em tarefa #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isReserved) status = `${row.taskInfo?.status === 'paused' ? 'Tarefa pausada' : 'Reservada'} #${row.taskInfo?.task_id || ''}`.trim();
@@ -1254,9 +1256,9 @@ function renderExtractSessionList(filterText = '') {
 
             return `
                 <div class="service-session-option ${selected ? 'selected' : ''} ${row.disabled ? 'disabled' : ''} ${row.inTask && !row.disabled ? 'extract-in-task' : ''}"
-                     onclick="selectExtractSession('${row.index}')"
+                     onclick="if (!event.target.closest('input')) selectExtractSession('${row.index}', !selectedExtractSessionIndexes.has('${row.index}'))"
                      data-session-search="${escapeHtml(row.label.toLowerCase())}">
-                    <input type="radio" name="extract-session-radio" value="${row.index}" ${selected ? 'checked' : ''} ${row.disabled ? 'disabled' : ''} onchange="selectExtractSession('${row.index}')">
+                    <input type="checkbox" name="extract-session-checkbox" value="${row.index}" ${selected ? 'checked' : ''} ${row.disabled ? 'disabled' : ''} onchange="selectExtractSession('${row.index}', this.checked)">
                     <div>
                         <strong>${escapeHtml(row.displayName)}</strong>
                         <small>${escapeHtml(row.username || '')}</small>
@@ -1267,20 +1269,20 @@ function renderExtractSessionList(filterText = '') {
         }).join('');
     }
 
-    const selectedRow = extractSessionRows.find(row => String(row.index) === String(select.value));
+    const selectedRows = extractSessionRows.filter(row => selectedExtractSessionIndexes.has(String(row.index)));
     if (counter) {
-        counter.textContent = selectedRow
-            ? `1 selecionada: ${selectedRow.displayName}`
+        counter.textContent = selectedRows.length
+            ? `${selectedRows.length} selecionada(s) para extração em paralelo`
             : `${extractSessionRows.filter(row => !row.disabled).length} disponível(is) para extração`;
     }
 }
 
-function selectExtractSession(index) {
+function selectExtractSession(index, checked) {
     const row = extractSessionRows.find(item => String(item.index) === String(index));
     if (!row) return;
     if (row.disabled && !row.inTask) return;
-    const select = document.getElementById('extract-session');
-    if (select) select.value = String(index);
+    if (checked) selectedExtractSessionIndexes.add(String(index));
+    else selectedExtractSessionIndexes.delete(String(index));
     renderExtractSessionList(document.getElementById('extract-session-search')?.value || '');
 }
 
@@ -1328,7 +1330,7 @@ function parseExtractGroupList(text) {
 
 function extractMembersList() {
     if (window.extractionInProgress) return;
-    const sessionIndex = parseInt(document.getElementById('extract-session').value);
+    const sessionIndexes = [...selectedExtractSessionIndexes].map(Number);
     const linksText = document.getElementById('extract-group-list').value || '';
     const { groupLinks, invalidLines } = parseExtractGroupList(linksText);
     if (invalidLines.length) {
@@ -1347,8 +1349,8 @@ function extractMembersList() {
         private_id_mode: document.getElementById('extract-private-id-mode')?.checked || false
     };
 
-    if (isNaN(sessionIndex) || groupLinks.length === 0) {
-        showNotification('Selecione a sessão e informe pelo menos um link na lista.', 'warning');
+    if (!sessionIndexes.length || groupLinks.length === 0) {
+        showNotification('Selecione pelo menos uma sessão e informe um link na lista.', 'warning');
         return;
     }
 
@@ -1363,7 +1365,7 @@ function extractMembersList() {
     );
 
     socket.emit('extract_members_list', {
-        session_index: sessionIndex,
+        session_indexes: sessionIndexes,
         group_links: groupLinks,
         filters
     });

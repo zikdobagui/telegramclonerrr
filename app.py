@@ -3131,41 +3131,56 @@ def handle_extract_members_list(data):
         return
 
 
-    session_index = data.get('session_index')
+    session_indexes = data.get('session_indexes')
+    if session_indexes is None:
+        session_indexes = [data.get('session_index')]
+    elif isinstance(session_indexes, (str, int)):
+        session_indexes = [session_indexes]
     group_links = [str(link).strip() for link in data.get('group_links', []) if str(link).strip()]
     extraction_filters = data.get('filters') or {}
 
-    if session_index is None or not group_links:
-        emit('error', {'message': 'Selecione a sessão e informe os links'})
+    if not session_indexes or not group_links:
+        emit('error', {'message': 'Selecione ao menos uma sessão e informe os links'})
         return
 
-    session_index = int(session_index)
+    try:
+        session_indexes = list(dict.fromkeys(int(index) for index in session_indexes if index is not None))
+    except (TypeError, ValueError):
+        emit('error', {'message': 'Seleção de sessões inválida'})
+        return
     sessions = session_manager.load_sessions()
-    if session_index < 0 or session_index >= len(sessions):
-        emit('error', {'message': 'Sessão inválida'})
+    if any(index < 0 or index >= len(sessions) for index in session_indexes):
+        emit('error', {'message': 'Uma ou mais sessões selecionadas são inválidas'})
         return
 
-    session_info = sessions[session_index]
-    can_extract, message = check_session_lock('extraction', session_name=session_info['session_name'])
-    if not can_extract:
-        emit('error', {'message': message})
-        emit_extract_log(f'❌ {message}', 'error')
-        return
-    if not session_info.get('active', True):
-        emit('error', {'message': 'Sessão indisponível para extração'})
-        emit_extract_log('❌ Sessão indisponível para extração', 'error')
+    selected_sessions = []
+    for index in session_indexes:
+        session_info = sessions[index]
+        if not session_info.get('active', True):
+            emit_extract_log(f'❌ Sessão {index + 1} está indisponível.', 'error')
+            return
+        can_extract, message = check_session_lock('extraction', session_name=session_info['session_name'])
+        if not can_extract:
+            emit('error', {'message': message})
+            emit_extract_log(f'❌ {message}', 'error')
+            return
+        selected_sessions.append((index, session_info))
+
+    if not selected_sessions:
+        emit_extract_log('❌ Selecione pelo menos uma sessão disponível.', 'error')
         return
     current_username = session.get('username')
     paths = get_user_paths()
-    if paths:
-        session_info['session_path'] = os.path.join(paths['sessions_dir'], session_info['session_name'])
+    for _, session_info in selected_sessions:
+        if paths:
+            session_info['session_path'] = os.path.join(paths['sessions_dir'], session_info['session_name'])
 
     process_id = start_process(
         'extraction',
         'Extração por lista',
         total=len(group_links),
         username=current_username,
-        detail=f'{len(group_links)} grupo(s)'
+        detail=f'{len(group_links)} grupo(s), {len(selected_sessions)} sessão(ões)'
     )
 
     def extract_list():
@@ -3174,101 +3189,111 @@ def handle_extract_members_list(data):
 
         created_files = []
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        temp_members_file = os.path.join(paths['data_dir'], f'members_extract_list_tmp_{current_username or "user"}.json')
         cancel_event = threading.Event()
         active = {'cancel': cancel_event, 'extractors': []}
         active_key = current_username or '_anonymous'
-        with active_extractions_lock:
-            active_extractions[active_key] = active
-
+        reserved_names = [info['session_name'] for _, info in selected_sessions]
+        extraction_reserved = True
         try:
-            emit_extract_log(f'🚀 Iniciando extração por lista: {len(group_links)} grupo(s)', 'info')
+            with extraction_start_guard:
+                for session_name in reserved_names:
+                    allowed, message = check_session_lock('extraction', username=current_username, session_name=session_name)
+                    if not allowed:
+                        raise ValueError(message)
+                active_extractions[active_key] = active
+
+            emit_extract_log(f'🚀 Iniciando extração por lista: {len(group_links)} grupo(s), usando {min(len(selected_sessions), len(group_links))} sessão(ões) em paralelo.', 'info')
             if extraction_filters.get('private_id_mode'):
                 emit_extract_log('🔐 Modo ID privado ativo para a lista: cada ID será buscado nos diálogos da sessão selecionada.', 'info')
+            results_lock = threading.Lock()
+            progress_lock = threading.Lock()
+            progress_state = {'done': 0}
+            worker_sessions = selected_sessions[:min(len(selected_sessions), len(group_links))]
+            if len(group_links) == 1 and len(selected_sessions) > 1:
+                emit_extract_log('ℹ️ Um único grupo é processado por uma sessão; sessões adicionais ajudam quando há vários grupos na lista.', 'info')
+            assignments = [([], session_info) for _, session_info in worker_sessions]
+            for index, link in enumerate(group_links):
+                assignments[index % len(assignments)][0].append((index + 1, link))
 
-            for idx, group_link in enumerate(group_links, 1):
+            def extract_group(session_info, idx, group_link):
                 if cancel_event.is_set():
-                    raise InterruptedError('Extração cancelada pelo usuário.')
-                update_process(
-                    process_id,
-                    username=current_username,
-                    current=idx - 1,
-                    total=len(group_links),
-                    message=f'Extraindo grupo {idx}/{len(group_links)}',
-                    detail=group_link
-                )
-                emit_extract_log(f'━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━', 'info')
-                emit_extract_log(f'📌 Grupo {idx}/{len(group_links)}: {group_link}', 'info')
-
-                extractor = MemberExtractor(api_id, api_hash, paths['data_dir'], temp_members_file)
-                active['extractors'].append(extractor)
+                    return
+                emit_extract_log(f'📌 Grupo {idx}/{len(group_links)} iniciado por {session_info.get("first_name") or session_info["session_name"]}: {group_link}', 'info')
+                worker_data_dir = os.path.join(paths['data_dir'], f'.extract_{uuid4().hex}')
+                os.makedirs(worker_data_dir, exist_ok=True)
+                worker_members_file = os.path.join(worker_data_dir, 'members.json')
+                extractor = MemberExtractor(api_id, api_hash, worker_data_dir, worker_members_file)
+                with results_lock:
+                    active['extractors'].append(extractor)
 
                 def progress_callback(log_type, message):
-                    emit_extract_log(message, log_type)
+                    emit_extract_log(f'[Grupo {idx}] {message}', log_type)
                     if cancel_event.is_set():
                         extractor.cancel()
 
                 extractor.set_progress_callback(progress_callback)
-                members = extractor.extract_members(session_info, group_link, extraction_filters)
+                try:
+                    members = extractor.extract_members(session_info, group_link, extraction_filters)
+                except Exception as worker_error:
+                    emit_extract_log(f'❌ Grupo {idx}/{len(group_links)} interrompido: {worker_error}', 'error')
+                    with progress_lock:
+                        progress_state['done'] += 1
+                        done = progress_state['done']
+                    update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
+                    return
                 if cancel_event.is_set():
-                    raise InterruptedError('Extração cancelada pelo usuário.')
-
+                    return
                 if extractor.last_error:
-                    emit_extract_log(
-                        f'Grupo {idx}/{len(group_links)} falhou e nenhum arquivo vazio sera criado.',
-                        'error'
-                    )
-                    update_process(
-                        process_id,
-                        username=current_username,
-                        current=idx,
-                        total=len(group_links),
-                        message=f'Falha no grupo {idx}/{len(group_links)}',
-                        detail=group_link
-                    )
-                    continue
-
-                export_file = os.path.join(paths['data_dir'], 'members_export.json')
-                group_name = f'Grupo {idx}'
-                if os.path.exists(export_file):
+                    emit_extract_log(f'❌ Grupo {idx}/{len(group_links)} falhou: {extractor.last_error}', 'error')
+                else:
+                    export_file = os.path.join(worker_data_dir, 'members_export.json')
+                    group_name = f'Grupo {idx}'
                     try:
-                        with open(export_file, 'r', encoding='utf-8') as f:
-                            export_data = json.load(f)
-                            group_name = export_data.get('group_name') or group_name
+                        export_data = load_json_file(export_file, {})
+                        group_name = export_data.get('group_name') or group_name
                     except Exception:
                         pass
+                    filename = f'members_export_grupo_{idx:02d}_{make_safe_export_name(group_name)}_{timestamp}.json'
+                    output_data = {
+                        'group_name': group_name,
+                        'source_group_link': group_link,
+                        'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                        'list_batch_number': idx,
+                        'total_groups_in_list': len(group_links),
+                        'total_members': len(members),
+                        'members': members
+                    }
+                    atomic_write_json(os.path.join(paths['data_dir'], filename), output_data)
+                    with results_lock:
+                        created_files.append({
+                            'filename': filename,
+                            'group_name': group_name,
+                            'source_group_link': group_link,
+                            'total_members': len(members)
+                        })
+                    shutil.rmtree(worker_data_dir, ignore_errors=True)
+                    emit_extract_log(f'✅ Grupo {idx}/{len(group_links)} concluído: {len(members)} membros · {filename}', 'success')
+                with progress_lock:
+                    progress_state['done'] += 1
+                    done = progress_state['done']
+                update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
 
-                filename = f'members_export_grupo_{idx:02d}_{make_safe_export_name(group_name)}_{timestamp}.json'
-                file_path = os.path.join(paths['data_dir'], filename)
-                output_data = {
-                    'group_name': group_name,
-                    'source_group_link': group_link,
-                    'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                    'list_batch_number': idx,
-                    'total_groups_in_list': len(group_links),
-                    'total_members': len(members),
-                    'members': members
-                }
+            worker_threads = []
+            for assigned, session_info in assignments:
+                def run_assigned(items=assigned, worker_session=session_info):
+                    thread_context.username = current_username
+                    for idx, group_link in items:
+                        if cancel_event.is_set():
+                            break
+                        extract_group(worker_session, idx, group_link)
+                worker = threading.Thread(target=run_assigned, daemon=True)
+                worker_threads.append(worker)
+                worker.start()
+            for worker in worker_threads:
+                worker.join()
 
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(output_data, f, indent=4, ensure_ascii=False)
-
-                created_files.append({
-                    'filename': filename,
-                    'group_name': group_name,
-                    'source_group_link': group_link,
-                    'total_members': len(members)
-                })
-
-                emit_extract_log(f'💾 Arquivo separado criado: {filename} ({len(members)} membros)', 'success')
-                update_process(
-                    process_id,
-                    username=current_username,
-                    current=idx,
-                    total=len(group_links),
-                    message=f'Grupo {idx}/{len(group_links)} concluído com {len(members)} membro(s)',
-                    detail=group_name
-                )
+            if cancel_event.is_set():
+                raise InterruptedError('Extração cancelada pelo usuário.')
 
             if not created_files:
                 raise RuntimeError('Nenhum grupo da lista foi extraido com sucesso')
@@ -3315,15 +3340,18 @@ def handle_extract_members_list(data):
             with active_extractions_lock:
                 if active_extractions.get(active_key) is active:
                     active_extractions.pop(active_key, None)
-            set_session_lock('extraction', False, username=current_username)
-            try:
-                if os.path.exists(temp_members_file):
-                    os.remove(temp_members_file)
-            except Exception:
-                pass
+            if extraction_reserved:
+                set_session_lock('extraction', False, username=current_username)
 
     try:
-        start_extraction_worker(extract_list, current_username, session_info['session_name'])
+        with extraction_start_guard:
+            for session_name in reserved_names:
+                allowed, message = check_session_lock('extraction', username=current_username, session_name=session_name)
+                if not allowed:
+                    raise ValueError(message)
+            set_session_lock('extraction', True, username=current_username, session_names=reserved_names)
+            worker = threading.Thread(target=extract_list, daemon=True)
+            worker.start()
     except Exception as error:
         emit('error', {'message': str(error)})
         finish_process(process_id, username=current_username, status='error', message=str(error))

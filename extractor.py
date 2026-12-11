@@ -443,61 +443,53 @@ class MemberExtractor:
                 if self.progress_callback:
                     self.progress_callback('info', '🔄 Método 1: Extração direta...')
                 
-                offset = 0
                 limit = 200
-                page = 1
-
-                while True:
-                    self._check_cancelled()
-                    if self.progress_callback:
-                        self.progress_callback('info', f'📄 Buscando página {page} de membros... (offset {offset})')
-
-                    try:
-                        participants = await asyncio.wait_for(
-                            client(GetParticipantsRequest(
-                                channel=group,
-                                filter=ChannelParticipantsSearch(''),
-                                offset=offset,
-                                limit=limit,
-                                hash=0
-                            )),
-                            timeout=45
-                        )
-                    except asyncio.TimeoutError:
+                total_hint = None
+                page_count = 0
+                async def fetch_partition(offset, page_stride):
+                    nonlocal total_hint, page_count
+                    page = offset // limit + 1
+                    while True:
+                        self._check_cancelled()
                         if self.progress_callback:
-                            self.progress_callback('error', '⏱️ Telegram demorou demais para responder; a extração foi interrompida para evitar uma contagem incompleta.')
-                        raise RuntimeError('Tempo limite ao buscar membros; a lista pode estar incompleta. Tente novamente.')
-                    except Exception as page_error:
+                            self.progress_callback('info', f'📄 Buscando página {page} (offset {offset})...')
+                        try:
+                            page_result = await asyncio.wait_for(client(GetParticipantsRequest(
+                                channel=group, filter=ChannelParticipantsSearch(''),
+                                offset=offset, limit=limit, hash=0
+                            )), timeout=45)
+                        except asyncio.TimeoutError as timeout_error:
+                            if self.progress_callback:
+                                self.progress_callback('error', f'⏱️ Tempo limite na página {page}.')
+                            raise RuntimeError(f'Tempo limite ao buscar a página {page}; a lista pode estar incompleta.') from timeout_error
+                        except Exception as page_error:
+                            if self.progress_callback:
+                                self.progress_callback('error', f'⚠️ Falha ao buscar a página {page}: {page_error}')
+                            raise RuntimeError(f'Falha ao buscar a página {page}: {page_error}') from page_error
+                        users = getattr(page_result, 'users', []) or []
+                        total_hint = max(total_hint or 0, getattr(page_result, 'count', 0) or 0) or None
+                        if not users:
+                            break
+                        for user in users:
+                            if user.id not in seen_ids:
+                                seen_ids.add(user.id)
+                                all_participants.append(user)
+                        page_count += 1
                         if self.progress_callback:
-                            self.progress_callback('error', f'⚠️ Falha ao buscar a página {page}: {str(page_error)}')
-                        raise RuntimeError(f'Falha ao buscar a página {page}: {page_error}') from page_error
+                            total_text = f' / aprox. {total_hint}' if total_hint else ''
+                            self.progress_callback('info', f'📥 Página {page}: {len(users)} recebidos · {len(seen_ids)} únicos{total_text}')
+                        if len(users) < limit or (total_hint is not None and offset + page_stride * limit >= total_hint):
+                            break
+                        offset += page_stride * limit
+                        page = offset // limit + 1
+                        await asyncio.sleep(0.2)
 
-                    users = getattr(participants, 'users', []) or []
-                    if not users:
-                        if self.progress_callback:
-                            self.progress_callback('info', '📭 Nenhum membro novo retornado nessa página.')
-                        break
-
-                    new_in_page = 0
-                    for user in users:
-                        if user.id not in seen_ids:
-                            all_participants.append(user)
-                            seen_ids.add(user.id)
-                            count += 1
-                            new_in_page += 1
-
-                    if self.progress_callback:
-                        total_hint = getattr(participants, 'count', None)
-                        total_text = f' / aprox. {total_hint}' if total_hint is not None else ''
-                        percent = f' ({min(100, round(count * 100 / total_hint))}%)' if total_hint else ''
-                        self.progress_callback('info', f'📥 Página {page}: +{new_in_page} novos | Coletados: {count}{total_text}{percent}')
-
-                    if len(users) < limit or new_in_page == 0:
-                        break
-
-                    offset += len(users)
-                    page += 1
-                    await asyncio.sleep(0.35)
+                # Parallel page requests on one client are unsafe for private
+                # groups and may return inconsistent offsets; multi-session
+                # acceleration is handled by distributing separate groups.
+                await fetch_partition(0, 1)
+                all_participants.sort(key=lambda user: user.id)
+                count = len(all_participants)
                 
                 if self.progress_callback:
                     self.progress_callback('info', f'✅ Método 1 completo: {len(all_participants)} membros')
