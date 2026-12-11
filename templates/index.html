@@ -8536,7 +8536,18 @@
             <span id="extract-status" class="extract-status" role="status">Pronto para extrair</span>
         </div>
         
-        <div id="extract-logs" class="logs workflow-output"></div>
+        <section id="extract-progress" class="extract-progress" aria-labelledby="extract-progress-title" hidden>
+            <div class="extract-progress-header">
+                <h3 id="extract-progress-title">Progresso da extração</h3>
+                <strong id="extract-progress-percent">0%</strong>
+            </div>
+            <progress id="extract-progress-bar" max="100" value="0" aria-labelledby="extract-progress-title"></progress>
+            <p id="extract-progress-count" class="extract-progress-count"></p>
+        </section>
+        <details id="extract-details" class="workflow-output extract-details" hidden>
+            <summary>Detalhes da extração <span id="extract-warning-count"></span></summary>
+            <div id="extract-logs" class="logs"></div>
+        </details>
         <div class="extract-results">
             <h3>Arquivos extraídos</h3>
             <div class="workflow-actions">

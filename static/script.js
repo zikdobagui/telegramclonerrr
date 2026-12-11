@@ -127,10 +127,6 @@ socket.on('reaction_progress', (data) => {
 
 socket.on('process_update', (data) => {
     loadProcesses();
-    if (data.type === 'extraction' && ['completed', 'error', 'cancelled'].includes(data.status)) {
-        setExtractionState('idle', data.status === 'completed' ? 'Extração concluída' : data.status === 'cancelled' ? 'Extração cancelada' : 'Extração com erro');
-        window.extractionCancelling = false;
-    }
     const activeTab = getActiveTabId();
     if (data.type === 'session_import') {
         const now = Date.now();
@@ -1403,6 +1399,11 @@ async function extractMembersList() {
     }
 
     document.getElementById('extract-logs').innerHTML = '';
+    const details = document.getElementById('extract-details');
+    details.hidden = true;
+    details.open = false;
+    document.getElementById('extract-warning-count').textContent = '';
+    renderExtractionProgress(0, groupLinks.length);
     window.extractionStartPending = true;
     setExtractionState('starting', 'Validando sessões selecionadas…');
     const confirmed = [];
@@ -1434,6 +1435,18 @@ async function extractMembersList() {
         split_batches: Number(document.getElementById('split-batches')?.value || 0),
         filters
     });
+}
+
+function renderExtractionProgress(processed, total) {
+    if (!total) return;
+    const percent = Math.floor(100 * Math.min(processed, total) / total);
+    const panel = document.getElementById('extract-progress');
+    if (!panel) return;
+    panel.hidden = false;
+    document.getElementById('extract-progress-percent').textContent = `${percent}%`;
+    document.getElementById('extract-progress-bar').value = percent;
+    document.getElementById('extract-progress-count').textContent =
+        total === 1 ? `${processed} de 1 grupo processado` : `${processed} de ${total} grupos processados`;
 }
 
 function setExtractionState(state, label) {
@@ -2446,6 +2459,7 @@ socket.on('extract_log', (data) => {
 });
 
 socket.on('extraction_started', (data) => {
+    if (!window.extractionStartPending) return;
     window.extractionStartPending = false;
     setExtractionState('running', `Extraindo ${data.groups} grupos com ${data.sessions} sessões…`);
 });
@@ -2454,6 +2468,7 @@ socket.on('extraction_rejected', (data) => {
     window.extractionStartPending = false;
     setExtractionState('idle', 'Extração não iniciada');
     addLog('extract-logs', `⛔ Extração não iniciada: ${data.message}`, 'error');
+    document.getElementById('extract-details').open = true;
     showNotification(data.message || 'Não foi possível iniciar a extração.', 'error');
 });
 
@@ -2555,6 +2570,10 @@ socket.on('extraction_complete', (data) => {
     setExtractionState('idle', `Concluída · ${data.count} registros`);
     window.extractionCancelling = false;
     if (data.list) {
+        const completedGroups = (data.files || []).length;
+        if (completedGroups < data.total_groups) {
+            setExtractionState('idle', `Finalizada · ${completedGroups} de ${data.total_groups} grupos concluídos`);
+        }
         const uniqueCount = Number.isInteger(data.unique_count) ? data.unique_count : data.count;
         const repeatedCount = Number.isInteger(data.repeated_records) ? data.repeated_records : Math.max(0, data.count - uniqueCount);
         addLog('extract-logs', `✅ Resumo: ${(data.files || []).length} grupos concluídos.`, 'success');
@@ -2586,16 +2605,19 @@ socket.on('extraction_complete', (data) => {
 
 socket.on('process_update', (data) => {
     if (data.type !== 'extraction') return;
+    renderExtractionProgress(data.processed_groups ?? data.current, data.total);
     if (data.status === 'error') {
         setExtractionState('idle', 'Extração com erro');
         window.extractionCancelling = false;
+        document.getElementById('extract-details').open = true;
     } else if (data.status === 'cancelled') {
         setExtractionState('idle', 'Extração cancelada');
         window.extractionCancelling = false;
     } else if (data.status === 'completed') {
-        window.extractionInProgress = false;
+        if (window.extractionInProgress) setExtractionState('idle', 'Extração concluída');
         window.extractionCancelling = false;
     }
+    if (data.status !== 'running') window.extractionStartPending = false;
 });
 
 socket.on('addition_complete', (data) => {
@@ -2630,6 +2652,14 @@ function addLog(elementId, message, type = 'info') {
     entry.className = `log-entry ${type}`;
     entry.textContent = `[${new Date().toLocaleTimeString()}] ${message}`;
     logs.appendChild(entry);
+    if (elementId === 'extract-logs') {
+        document.getElementById('extract-details').hidden = false;
+        if (type === 'warning' || type === 'error') {
+            const count = logs.querySelectorAll('.warning, .error').length;
+            document.getElementById('extract-warning-count').textContent =
+                count === 1 ? '1 aviso' : `${count} avisos`;
+        }
+    }
     logs.scrollTop = logs.scrollHeight;
     
     // Debug: mostra no console também

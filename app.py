@@ -3366,7 +3366,7 @@ def handle_extract_members_list(data):
                     with progress_lock:
                         progress_state['done'] += 1
                         done = progress_state['done']
-                    update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
+                        update_process(process_id, username=current_username, current=done, processed_groups=done, message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
                     return
                 if cancel_event.is_set():
                     shutil.rmtree(worker_data_dir, ignore_errors=True)
@@ -3423,7 +3423,7 @@ def handle_extract_members_list(data):
                 with progress_lock:
                     progress_state['done'] += 1
                     done = progress_state['done']
-                update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
+                    update_process(process_id, username=current_username, current=done, processed_groups=done, message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
                 return bool(extractor.last_error and extraction_auth_failed(extractor.last_error))
 
             worker_threads = []
@@ -3491,6 +3491,7 @@ def handle_extract_members_list(data):
                 'list': True,
                 'unique_count': unique_count,
                 'repeated_records': repeated_records,
+                'total_groups': len(group_links),
                 'files': created_files,
                 'index_file': index_filename
             }, current_username)
