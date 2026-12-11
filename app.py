@@ -17,7 +17,7 @@ from functools import lru_cache, wraps
 from datetime import datetime
 from werkzeug.utils import secure_filename
 from session_manager import SessionManager
-from extractor import MemberExtractor, get_session_auth_key_fingerprint
+from extractor import MemberExtractor, get_session_auth_key_fingerprint, snapshot_session
 from adder import MemberAdder
 from automation_manager import AutomationManager
 from user_manager import UserManager
@@ -1113,6 +1113,55 @@ def mark_extraction_session_unavailable(username, session_name, reason):
             manager.invalidate_cache()
     except Exception:
         logging.getLogger(__name__).warning('Não consegui marcar sessão de extração como indisponível', exc_info=True)
+
+
+def extraction_auth_failed(error):
+    message = str(error).upper()
+    return any(marker in message for marker in (
+        'AUTH_KEY_UNREGISTERED', 'AUTH_KEY_DUPLICATED', 'SESSION_REVOKED',
+        'USER_DEACTIVATED', 'DIFFERENT IP ADDRESSES', 'KEY IS NOT REGISTERED',
+        'SESSÃO NÃO AUTORIZADA', 'SESSÃO INVÁLIDA',
+    ))
+
+
+def probe_extraction_session(paths, name, api_id, api_hash):
+    from telethon import TelegramClient
+
+    async def probe():
+        with tempfile.TemporaryDirectory(prefix='extract_health_') as directory:
+            copy = os.path.join(directory, 'health.session')
+            snapshot_session(os.path.join(paths['sessions_dir'], name), copy, timeout=3)
+            client = TelegramClient(copy, api_id, api_hash, connection_retries=0,
+                                    request_retries=0, flood_sleep_threshold=0)
+            try:
+                await asyncio.wait_for(client.connect(), timeout=6)
+                return bool(await asyncio.wait_for(client.get_me(), timeout=6))
+            finally:
+                await asyncio.wait_for(client.disconnect(), timeout=3)
+
+    try:
+        return 'active' if asyncio.run(probe()) else 'disconnected'
+    except Exception as error:
+        return 'disconnected' if extraction_auth_failed(error) else 'unknown'
+
+
+@app.post('/api/extraction/session-health')
+@login_required
+def extraction_session_health():
+    username = session['username']
+    name = (request.get_json(silent=True) or {}).get('session_name')
+    with extraction_start_guard:
+        item = next((row for row in session_manager.load_sessions(force_reload=True)
+                     if row.get('session_name') == name), None)
+        if not item or not item.get('active', True) or item.get('status') == 'disconnected':
+            return jsonify(status='disconnected')
+        if not check_session_lock('extraction', username=username, session_name=name)[0]:
+            return jsonify(status='busy')
+        api_id, api_hash = get_next_api()
+        status = probe_extraction_session(get_user_paths(), name, api_id, api_hash) if api_id else 'unknown'
+        if status == 'disconnected':
+            mark_extraction_session_unavailable(username, name, 'Telegram não autorizou a sessão.')
+    return jsonify(status=status)
 
 
 @socketio.on('cancel_extraction')
@@ -3290,14 +3339,12 @@ def handle_extract_members_list(data):
                     shutil.rmtree(worker_data_dir, ignore_errors=True)
                     return
                 if extractor.last_error:
-                    emit_extract_log(f'❌ Grupo {idx}/{len(group_links)} falhou: {extractor.last_error}', 'error')
-                    error_code = extractor.last_error.upper()
-                    authorization_failure = any(code in error_code for code in ('AUTH_KEY_UNREGISTERED', 'AUTH_KEY_DUPLICATED', 'SESSION_REVOKED', 'USER_DEACTIVATED', 'SESSION_PASSWORD_NEEDED')) or (
-                        'AUTHORIZATION KEY' in error_code and 'DIFFERENT IP ADDRESSES' in error_code
-                    )
+                    authorization_failure = extraction_auth_failed(extractor.last_error)
                     if authorization_failure:
                         mark_extraction_session_unavailable(current_username, session_info['session_name'], extractor.last_error)
                         emit_extract_log(f'⛔ Sessão {session_info.get("first_name") or session_info["session_name"]} marcada como desconectada; valide ou substitua essa sessão.', 'error')
+                    else:
+                        emit_extract_log(f'❌ Grupo {idx}/{len(group_links)} falhou: {extractor.last_error}', 'error')
                     shutil.rmtree(worker_data_dir, ignore_errors=True)
                 else:
                     export_file = os.path.join(worker_data_dir, 'members_export.json')
@@ -3344,6 +3391,7 @@ def handle_extract_members_list(data):
                     progress_state['done'] += 1
                     done = progress_state['done']
                 update_process(process_id, username=current_username, current=done, total=len(group_links), message=f'{done}/{len(group_links)} grupos processados', detail=group_link)
+                return bool(extractor.last_error and extraction_auth_failed(extractor.last_error))
 
             worker_threads = []
             for assigned, session_info in assignments:
@@ -3352,7 +3400,9 @@ def handle_extract_members_list(data):
                     for idx, group_link in items:
                         if cancel_event.is_set():
                             break
-                        extract_group(worker_session, idx, group_link)
+                        if extract_group(worker_session, idx, group_link):
+                            emit_extract_log('Os grupos restantes atribuídos à sessão desconectada não serão processados nesta execução.', 'warning')
+                            break
                 worker = threading.Thread(target=run_assigned, daemon=True)
                 worker_threads.append(worker)
                 worker.start()

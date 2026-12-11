@@ -1172,6 +1172,40 @@ async function removeAllSessions() {
 
 let extractSessionRows = [];
 let selectedExtractSessionIndexes = new Set();
+let extractHealthCursor = 0;
+let extractHealthPending = false;
+
+async function checkExtractSessionHealth(row) {
+    const response = await fetch('/api/extraction/session-health', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({session_name: row.sessionName})
+    });
+    if (!response.ok) throw new Error('Não foi possível verificar a sessão.');
+    const {status} = await response.json();
+    row.health = status;
+    if (status === 'disconnected') {
+        row.disconnected = row.disabled = true;
+        selectedExtractSessionIndexes.delete(String(row.index));
+    }
+    filterExtractSessionList();
+    return status;
+}
+
+setInterval(async () => {
+    if (document.hidden || getActiveTabId() !== 'extract' ||
+        window.extractionInProgress || extractHealthPending) return;
+    const rows = extractSessionRows.filter(row => !row.disabled);
+    if (!rows.length) return;
+    extractHealthPending = true;
+    try {
+        await checkExtractSessionHealth(rows[extractHealthCursor++ % rows.length]);
+    } catch (error) {
+        console.warn(error);
+    } finally {
+        extractHealthPending = false;
+    }
+}, 10000);
 
 // Extração
 async function loadSessionsForExtract() {
@@ -1226,6 +1260,7 @@ async function loadSessionsForExtract() {
 
         extractSessionRows.push({
             index: originalIndex,
+            sessionName: session.session_name,
             displayName,
             username,
             label,
@@ -1257,9 +1292,9 @@ function renderExtractSessionList(filterText = '') {
     } else {
         list.innerHTML = visibleRows.map(row => {
             const selected = selectedExtractSessionIndexes.has(String(row.index));
-            let status = row.disconnected ? 'Desconectada' : row.isOperationLocked ? 'Em uso' : 'Livre';
+            let status = row.health === 'active' ? 'Autorizada' : 'A verificar';
             if (row.disconnected) status = 'Desconectada';
-            else if (row.isOperationLocked) status = 'Em uso';
+            else if (row.isOperationLocked || row.health === 'busy') status = 'Em uso';
             else if (row.isBlocked) status = `Em tarefa #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isReserved) status = `${row.taskInfo?.status === 'paused' ? 'Tarefa pausada' : 'Reservada'} #${row.taskInfo?.task_id || ''}`.trim();
             else if (row.isFlood) status = 'Flood liberado';
@@ -1341,7 +1376,7 @@ function parseExtractGroupList(text) {
     return { groupLinks, invalidLines };
 }
 
-function extractMembersList() {
+async function extractMembersList() {
     if (window.extractionInProgress) return;
     const sessionIndexes = [...selectedExtractSessionIndexes].map(Number);
     const linksText = document.getElementById('extract-group-list').value || '';
@@ -1370,6 +1405,21 @@ function extractMembersList() {
     document.getElementById('extract-logs').innerHTML = '';
     window.extractionStartPending = true;
     setExtractionState('starting', 'Validando sessões selecionadas…');
+    const confirmed = [];
+    for (const index of sessionIndexes) {
+        const row = extractSessionRows.find(item => item.index === index);
+        if (!row || row.disabled) continue;
+        const status = await checkExtractSessionHealth(row).catch(() => 'unknown');
+        if (status === 'active') confirmed.push(index);
+        else addLog('extract-logs', `${row.displayName}: sessão ignorada (${{
+            disconnected: 'desconectada', busy: 'em uso', unknown: 'autorização não confirmada'
+        }[status] || 'indisponível'}).`, 'warning');
+    }
+    if (!confirmed.length) {
+        window.extractionStartPending = false;
+        setExtractionState('idle', 'Nenhuma sessão com autorização confirmada');
+        return;
+    }
     showNotification(
         groupLinks.length === 1
             ? 'Iniciando extração do grupo informado...'
@@ -1379,7 +1429,7 @@ function extractMembersList() {
     );
 
     socket.emit('extract_members_list', {
-        session_indexes: sessionIndexes,
+        session_indexes: confirmed,
         group_links: groupLinks,
         filters
     });
