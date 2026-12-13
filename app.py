@@ -28,6 +28,7 @@ from logger import central_logger, log_info, log_error, log_warning, log_debug, 
 from runtime_diagnostics import DiagnosticFlask, install_http_diagnostics, install_process_diagnostics, record_event, report_exception
 from data_store import atomic_write_json, load_json_file
 from operations_store import OperationsStore
+from extraction_state import ExtractionState
 from group_campaigns import register_campaign_routes
 from group_visibility import register_visibility_routes
 from whatsapp_bridge import WhatsAppService, WhatsAppError, register_whatsapp_routes
@@ -117,6 +118,7 @@ managers_by_user = {
 reaction_monitors = {}
 processes_by_user = {}
 processes_lock = threading.RLock()
+extraction_state = ExtractionState()
 
 def _serialize_process(process):
     return dict(process)
@@ -226,6 +228,8 @@ def get_user_room(username=None):
     return f'user:{username}' if username else None
 
 def emit_to_user(event_name, payload, username=None):
+    username = get_current_username(username)
+    payload = extraction_state.record(username, event_name, payload)
     room = get_user_room(username)
     if room:
         socketio.emit(event_name, payload, room=room)
@@ -1164,6 +1168,12 @@ def extraction_session_health():
     return jsonify(status=status)
 
 
+@app.route('/api/extraction/status', methods=['GET'])
+@login_required
+def extraction_status():
+    return jsonify(success=True, extraction=extraction_state.snapshot(session['username']))
+
+
 @socketio.on('cancel_extraction')
 def handle_cancel_extraction():
     username = get_current_username()
@@ -1174,6 +1184,14 @@ def handle_cancel_extraction():
             for extractor in active.get('extractors', []):
                 extractor.cancel()
     if active:
+        snapshot = extraction_state.snapshot(username)
+        if snapshot:
+            with processes_lock:
+                process_id = snapshot['process']['id']
+                process = get_user_processes(username).get(process_id)
+                if process and process['status'] == 'running':
+                    update_process(process_id, username=username,
+                                   status='cancelling', message='Cancelamento solicitado…')
         emit_extract_log('⏹️ Cancelamento solicitado. A extração será encerrada com segurança.', 'warning')
     else:
         emit_extract_log('ℹ️ Não há extração ativa para cancelar.', 'info')

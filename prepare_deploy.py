@@ -23,6 +23,7 @@ def create_deployment_zip():
         'logger.py',
         'session_manager.py',
         'extractor.py',
+        'extraction_state.py',
         'adder.py',
         'smart_adder.py',
         'automation_manager.py',

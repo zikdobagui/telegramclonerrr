@@ -97,6 +97,7 @@ async function readJsonResponse(response) {
 socket.on('connect', () => {
     console.log('✅ Socket.IO conectado!');
     showNotification('Conectado ao servidor', 'success', 3000);
+    restoreExtractionState();
     // Ao reconectar, recarrega o estado persistido para recuperar tarefas
     // que continuaram executando enquanto a página estava fechada.
     if (typeof loadTasks === 'function') {
@@ -116,6 +117,7 @@ socket.on('connect_error', (error) => {
 
 // Quando o usuário volta para a aba, recupera status e logs atualizados.
 document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') restoreExtractionState();
     if (document.visibilityState === 'visible' && typeof loadTasks === 'function') {
         loadTasks().catch(error => console.warn('Falha ao atualizar tarefas:', error));
     }
@@ -228,7 +230,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 loadTasks();
                 loadTaskSessions();
             }
-            if (tab === 'extract') loadSessionsForExtract();
+            if (tab === 'extract') {
+                loadSessionsForExtract();
+                restoreExtractionState();
+            }
             if (tab === 'add') {
                 loadActiveSessions();
             }
@@ -1218,8 +1223,7 @@ async function loadSessionsForExtract() {
     const select = document.getElementById('extract-session');
     select.innerHTML = '<option value="">Selecione...</option>';
     extractSessionRows = [];
-    selectedExtractSessionIndexes = new Set();
-    
+    // Keep the user's selection when returning to this tab.
     data.sessions
         .map((session, originalIndex) => ({session, originalIndex}))
         .forEach(({session, originalIndex}) => {
@@ -2459,7 +2463,6 @@ socket.on('extract_log', (data) => {
 });
 
 socket.on('extraction_started', (data) => {
-    if (!window.extractionStartPending) return;
     window.extractionStartPending = false;
     setExtractionState('running', `Extraindo ${data.groups} grupos com ${data.sessions} sessões…`);
 });
@@ -2603,21 +2606,69 @@ socket.on('extraction_complete', (data) => {
     }
 });
 
+// The server owns the job; a new page only reattaches to its snapshot.
+let extractionRestorePending = false;
+let extractionEventVersion = 0;
+let extractionSnapshotRevision = null;
+let extractionProcessId = null;
+
+function applyExtractionProcess(data) {
+    if (!data || data.type !== 'extraction') return;
+    extractionProcessId = data.id;
+    window.extractionStartPending = false;
+    renderExtractionProgress(data.processed_groups ?? data.current, data.total);
+    if (data.status === 'running' || data.status === 'cancelling') {
+        window.extractionCancelling = data.status === 'cancelling';
+        setExtractionState(window.extractionCancelling ? 'cancelling' : 'running',
+            window.extractionCancelling ? 'Cancelamento solicitado…' : (data.message || 'Extração em andamento…'));
+    } else {
+        window.extractionCancelling = false;
+        const labels = {error: 'Extração com erro', cancelled: 'Extração cancelada', completed: 'Extração concluída'};
+        setExtractionState('idle', data.message || labels[data.status] || 'Extração finalizada');
+        const details = document.getElementById('extract-details');
+        if (details && data.status === 'error') details.open = true;
+    }
+}
+
+async function restoreExtractionState() {
+    if (extractionRestorePending || window.extractionStartPending || !document.getElementById('extract-status')) return;
+    extractionRestorePending = true;
+    const version = extractionEventVersion;
+    try {
+        const response = await fetch('/api/extraction/status', {cache: 'no-store'});
+        if (!response.ok) return;
+        const data = await response.json();
+        // Never let an older HTTP response overwrite a newer socket event.
+        if (version !== extractionEventVersion || !data.success || !data.extraction) return;
+        const state = data.extraction;
+        const changedJob = extractionProcessId !== state.process.id;
+        applyExtractionProcess(state.process);
+        if (changedJob || extractionSnapshotRevision !== state.revision) {
+            const logs = document.getElementById('extract-logs');
+            if (logs) logs.innerHTML = '';
+            const warnings = document.getElementById('extract-warning-count');
+            if (warnings) warnings.textContent = '';
+            (state.logs || []).forEach(log => addLog('extract-logs', log.message, log.type));
+            extractionSnapshotRevision = state.revision;
+        }
+    } catch (error) {
+        console.warn('Não foi possível recuperar a extração:', error);
+    } finally {
+        extractionRestorePending = false;
+    }
+}
+
 socket.on('process_update', (data) => {
     if (data.type !== 'extraction') return;
-    renderExtractionProgress(data.processed_groups ?? data.current, data.total);
-    if (data.status === 'error') {
-        setExtractionState('idle', 'Extração com erro');
-        window.extractionCancelling = false;
-        document.getElementById('extract-details').open = true;
-    } else if (data.status === 'cancelled') {
-        setExtractionState('idle', 'Extração cancelada');
-        window.extractionCancelling = false;
-    } else if (data.status === 'completed') {
-        if (window.extractionInProgress) setExtractionState('idle', 'Extração concluída');
-        window.extractionCancelling = false;
-    }
-    if (data.status !== 'running') window.extractionStartPending = false;
+    extractionEventVersion++;
+    applyExtractionProcess(data);
+});
+socket.on('extract_log', () => { extractionEventVersion++; });
+document.addEventListener('DOMContentLoaded', () => {
+    restoreExtractionState();
+    setInterval(() => {
+        if (!document.hidden) restoreExtractionState();
+    }, 5000);
 });
 
 socket.on('addition_complete', (data) => {
@@ -2639,6 +2690,7 @@ socket.on('error', (data) => {
     }
     showNotification(data.message, 'error');
 });
+
 
 // Helpers
 function addLog(elementId, message, type = 'info') {
