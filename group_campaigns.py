@@ -208,7 +208,8 @@ def session_auth_error(error):
                     'UserDeactivatedBanError', 'UserDeactivatedError', 'UnauthorizedError'} or any(
                 text in message for text in ('authkeyduplicated', 'auth_key_duplicated',
                     'authorization key (session file) was used under two different ip addresses',
-                    'authkeyunregistered', 'auth_key_unregistered', 'sessionrevoked', 'session_revoked',
+                    'authkeyunregistered', 'auth_key_unregistered', 'authkeyinvalid', 'auth_key_invalid',
+                    'authkeynotfound', 'unauthorizederror', 'userdeactivatederror', 'sessionrevoked', 'session_revoked',
                     'sessionexpired', 'session_expired', 'userdeactivatedban', 'user_deactivated_ban',
                     'sessão não autorizada')) or ('sessão ' in message and ' não autorizada' in message):
             return error
@@ -267,9 +268,34 @@ def mark_session_frozen(data_dir, name):
     atomic_write_json(os.path.join(data_dir, 'session_frozen.json'), saved)
 
 
+def session_authorization_wait(data_dir, name):
+    """Authorization failures stay suspended until an explicit successful validation."""
+    from data_store import load_json_file
+    details = load_json_file(os.path.join(data_dir, 'session_flood_details.json'), {})
+    detail = details.get(name, {}) if isinstance(details, dict) else {}
+    if isinstance(detail, dict) and session_auth_error(ValueError(
+            str(detail.get('kind', '')) + ': ' + str(detail.get('reason', '')))):
+        return detail
+    return None
+
+
+def clear_session_authorization_wait(data_dir, name):
+    """Call only after Telegram confirms this session is authorized."""
+    from data_store import load_json_file, atomic_write_json
+    if session_authorization_wait(data_dir, name) is None:
+        return False
+    for filename in ('session_flood_details.json', 'session_floods.json'):
+        path = os.path.join(data_dir, filename)
+        values = load_json_file(path, {})
+        if isinstance(values, dict):
+            values.pop(name, None)
+            atomic_write_json(path, values)
+    return True
+
+
 def session_wait_until(data_dir, session_name):
     """Read the shared session cooldown file without failing a campaign."""
-    if session_name in frozen_sessions(data_dir):
+    if session_name in frozen_sessions(data_dir) or session_authorization_wait(data_dir, session_name):
         return datetime.max
     try:
         with open(os.path.join(data_dir, 'session_floods.json'), encoding='utf-8') as source:
@@ -305,6 +331,12 @@ def session_wait_details(data_dir, session_names):
     for name in session_names:
         if name in frozen:
             result.append({'name': name, 'until': None, 'until_text': 'revisão manual no Telegram', 'requires_review': True, 'reason': frozen[name].get('reason', 'Conta congelada'), 'kind': 'FrozenMethodInvalidError'})
+            continue
+        auth = session_authorization_wait(data_dir, name)
+        if auth:
+            result.append({'name': name, 'until': None, 'until_text': 'reconectar e validar a sessão',
+                           'requires_review': True, 'review_label': 'Reconectar e validar a sessão; esperar não recupera a autorização',
+                           'reason': auth.get('reason', ''), 'kind': auth.get('kind', '')})
             continue
         raw = saved.get(name)
         value = raw.get('until') if isinstance(raw, dict) else raw
@@ -351,6 +383,8 @@ def expired_session_waits(data_dir, session_names):
         return []
     expired = []
     for name in session_names:
+        if session_authorization_wait(data_dir, name):
+            continue
         raw = saved.get(name)
         value = raw.get('until') if isinstance(raw, dict) else raw
         try:
@@ -372,10 +406,10 @@ def place_session_on_wait(data_dir, session_name, error, seconds_override=None):
     if seconds_override is not None:
         seconds = max(1, int(seconds_override))
     elif session_auth_error(error) is not None:
-        seconds = 300  # Recheck later; authorization still requires reconnecting the account.
+        seconds = 300  # Authorization errors are indefinite (until=datetime.max); requires manual clear_session_authorization_wait()
     elif not getattr(error, 'seconds', None):
         seconds = 24 * 60 * 60
-    until = datetime.now() + __import__('datetime').timedelta(seconds=seconds)
+    until = datetime.max if session_auth_error(error) is not None else datetime.now() + __import__('datetime').timedelta(seconds=seconds)
     path = os.path.join(data_dir, 'session_floods.json')
     try:
         data = {}
@@ -2688,7 +2722,7 @@ class TelegramCampaignGateway:
                         raise LeadReferenceInvalidError(
                             f'Não foi possível acessar/consultar o grupo de origem nesta sessão: {type(error).__name__}: {str(error)[:240]}'
                         ) from error
-            if not refresh and expected and payload.get('access_hash'):
+            if not refresh and expected and 'access_hash' in payload:
                 # Ask Telegram to validate the exported reference before inviting.
                 audit(f'Sessão {name}: validando o ID exportado nesta conta antes do convite.')
                 try:
@@ -2851,6 +2885,16 @@ class TelegramCampaignGateway:
                 own_hash = getattr(self, 'lookup_lead_reference', lambda name, uid: None)(name, uid)
                 if own_hash:
                     return InputUser(uid, int(own_hash))
+                # Exported hashes belong to the extracting Telegram account.
+                # Reuse only when that same account is confirming the same ID.
+                account_id = (self.sessions.get(name) or {}).get('user_id')
+                extracted_by = payload.get('extracted_by_user_id')
+                if (account_id and extracted_by and str(account_id) == str(extracted_by)
+                        and str(payload.get('id')) == str(uid) and payload.get('access_hash')):
+                    try:
+                        return InputUser(uid, int(payload['access_hash']))
+                    except (ValueError, TypeError):
+                        pass
                 try:
                     user = checked_user(await client.get_input_entity(PeerUser(uid)))
                     if user:
@@ -3293,7 +3337,7 @@ async def parallel_group_additions(store, cid, group, gateway, names, settings):
                     place_session_on_wait(data_dir, failed_name, cause)
                     store.finish(delivery['id'], 'retry', f'{type(cause).__name__}: {cause}')
                     retry_at[failed_name] = time.time() + 300
-                    store.event(cid, f'Sessão {failed_name}: falha de autorização ({type(cause).__name__}). Reconecte esta conta; se a chave foi duplicada, pare o uso simultâneo da mesma sessão em outros servidores. Nova consulta em 5 minutos, sem garantia de recuperação automática. Grupo {group["slot"]} preservado; isso não indica queda do grupo.')
+                    store.event(cid, f'Sessão {failed_name}: falha de autorização ({type(cause).__name__}). Reconecte esta conta; se a chave foi duplicada, pare o uso simultâneo da mesma sessão em outros servidores. Sessão suspensa até reconexão e validação bem-sucedida. Grupo {group["slot"]} preservado; isso não indica queda do grupo.')
                     return
                 if isinstance(error, GroupAccessError) or expired_group_invite(error):
                     store.finish(delivery['id'], 'retry', str(error))
@@ -3718,7 +3762,7 @@ async def campaign_loop(store, cid, gateway):
                         saved = next(g for g in store.groups(cid) if g['id'] == gid)
                         status = ('warming' if saved['warm_until'] > time.time() else 'ready') if saved['channel_id'] else 'pending'
                         store.group_update(gid, status=status, error='')
-                        store.event(cid, f'Sessão {failed_name}: falha de autorização ({type(cause).__name__}). Reconecte a conta e evite usar a mesma sessão em servidores diferentes. Grupo {group["slot"]} preservado; não há evidência de queda. A sessão será consultada novamente em 5 minutos.')
+                        store.event(cid, f'Sessão {failed_name}: falha de autorização ({type(cause).__name__}). Reconecte a conta e evite usar a mesma sessão em servidores diferentes. Grupo {group["slot"]} preservado; não há evidência de queda. Sessão suspensa até reconexão e validação bem-sucedida.')
                         worked = True
                         continue
                     if session_restriction(error) or frozen_account(error):

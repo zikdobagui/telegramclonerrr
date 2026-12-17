@@ -42,9 +42,21 @@ for stream in (sys.stdout, sys.stderr):
 app = DiagnosticFlask(__name__)
 install_http_diagnostics(app)
 central_logger.exception_reporter = report_exception
-app.config['SECRET_KEY'] = 'telegram-automation-secret-key-2024-multi-user'
+
+# Security: Load SECRET_KEY from environment variable (never hardcode!)
+app.config['SECRET_KEY'] = os.environ.get('FLASK_SECRET_KEY', '')
+if not app.config['SECRET_KEY']:
+    # Generate secure random key if not provided (development only)
+    if os.environ.get('FLASK_ENV') != 'production':
+        app.config['SECRET_KEY'] = os.urandom(32).hex()
+    else:
+        raise RuntimeError('FLASK_SECRET_KEY environment variable must be set in production')
+
 app.config['PERMANENT_SESSION_LIFETIME'] = 86400  # 24 horas
-socketio = SocketIO(app, cors_allowed_origins="*")
+
+# Security: Restrict CORS to specific origins
+allowed_origins = os.environ.get('ALLOWED_ORIGINS', 'http://localhost:5000').split(',')
+socketio = SocketIO(app, cors_allowed_origins=allowed_origins)
 
 
 @socketio.on_error_default
@@ -2520,6 +2532,8 @@ def validate_session(session_name):
         
         if result['success'] and result.get('authorized'):
             # Atualiza informações da sessão no config
+            from group_campaigns import clear_session_authorization_wait
+            authorization_cleared = clear_session_authorization_wait(paths['data_dir'], session_name)
             sessions = session_manager.load_sessions()
             for session in sessions:
                 if session['session_name'] == session_name:
@@ -2531,6 +2545,8 @@ def validate_session(session_name):
                     session['user_id'] = user_info['user_id']
                     session['active'] = True
                     session['status'] = 'active'
+                    if authorization_cleared:
+                        session['flood_until'] = None
                     break
             
             session_manager.sessions = sessions
