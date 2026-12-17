@@ -1,0 +1,122 @@
+﻿/* Crimson — shared visual system for every workspace tab and public screen.
+   Loaded last deliberately: legacy feature styles remain functionally intact. */
+:root, html[data-workspace] body[data-design="studio"], body.marketing {
+ --primary:#e53950;--primary-dark:#bf253b;--primary-light:#35151d;--accent:#f05a6d;
+ --bg-primary:#0b090a;--bg-secondary:#141113;--bg-tertiary:#1e191c;--bg-hover:#2a2025;
+ --text-primary:#faf5f7;--text-secondary:#c4b8be;--text-tertiary:#a99ba3;
+ --border:#34272e;--border-light:#49323b;--border-hover:#a74759;
+ --studio-bg:#0b090a;--studio-panel:#151114;--studio-raised:#21191e;
+ --studio-line:#35282f;--studio-text:#faf5f7;--studio-muted:#baabb3;--studio-accent:#e53950;--studio-soft:#35151e;
+ --p-bg:#0b090a;--p-surface:#171215;--p-ink:#faf5f7;--p-muted:#baabb3;
+ --p-accent:#ff7789;--p-action:#df3049;--p-action-ink:#fff;--p-accent-ink:#fff;
+ --p-inv-bg:#201016;--p-inv-surface:#2b1820;--p-inv-ink:#fff;--p-inv-muted:#d0b9c2;
+ --p-inv-accent:#ff8696;--p-inv-action:#e53950;--p-inv-action-ink:#fff;
+ color-scheme:dark;
+}
+html[data-workspace] body[data-design="studio"][data-theme="ocean"] {
+ --studio-bg:#10090d;--studio-panel:#1d1118;--studio-raised:#2c1923;--studio-line:#472632;--studio-soft:#461727;
+}
+html body[data-design="studio"],html body.marketing {background:var(--studio-bg,#0b090a)!important;color:#faf5f7;font-family:'Familjen Grotesk','Segoe UI',sans-serif!important;}
+body[data-design="studio"] .sidebar {background:#100c0f!important;border-right-color:#35232c!important;}
+body[data-design="studio"] .sidebar-brand {padding-bottom:24px!important;border-bottom:1px solid #35232c!important;margin-bottom:18px!important;}
+body[data-design="studio"] :is(.sidebar-brand-mark,.profile-avatar) {background:linear-gradient(145deg,#ee405b,#a61836)!important;color:#fff!important;border:1px solid #fa6479!important;border-radius:12px!important;box-shadow:0 5px 22px #bd18342b!important;}
+body[data-design="studio"] .sidebar-brand-copy strong {font-size:23px!important;letter-spacing:-1px!important;}
+body[data-design="studio"] .menu-section-title {color:#a48d98!important;letter-spacing:.16em!important;margin-top:20px!important;}
+body[data-design="studio"] .sidebar .menu-item {color:#bbaab3!important;min-height:43px;border:1px solid transparent!important;border-radius:9px!important;margin-bottom:3px!important;}
+body[data-design="studio"] .sidebar .menu-item:hover {background:#23171e!important;color:#fff!important;text-decoration:none!important;}
+body[data-design="studio"] .sidebar .menu-item.active {background:linear-gradient(90deg,#4d1928,#2b131d)!important;border-color:#742d40!important;box-shadow:inset 3px 0 #ff647c!important;color:#fff!important;animation:none!important;}
+body[data-design="studio"] .sidebar .menu-item.active i {color:#ff8296!important;}
+body[data-design="studio"] :is(.privacy-toggle,.profile-logout,.sidebar-collapse-toggle,.mobile-toggle) {background:#21171d!important;border:1px solid #44303b!important;color:#d9bdca!important;}
+body[data-design="studio"] .panel-topbar {border-bottom-color:var(--studio-line)!important;}
+body[data-design="studio"] :is(.content-header,.gc-workspace-header,.dashboard-plans-heading) {border-bottom:1px solid var(--studio-line)!important;padding-bottom:22px!important;margin-bottom:26px!important;}
+body[data-design="studio"] :is(.content-header h2,.gc-workspace-header h2,.dashboard-plans-heading h2) {font-size:clamp(25px,2.6vw,34px)!important;font-weight:650!important;letter-spacing:-1px!important;color:#fff6f9!important;}
+body[data-design="studio"] :is(.card,.dashboard-panel,.dashboard-card,.dashboard-health,.plan-card,.gc-panel,.gc-step,.gv-panel,.wa-panel,.clone-editor-section,.modal-content,.task-card,.session-card,.clone-card) {background:var(--studio-panel)!important;border:1px solid var(--studio-line)!important;border-radius:14px!important;box-shadow:0 6px 24px #00000018!important;color:var(--studio-text)!important;}
+body[data-design="studio"] :is(.card-header,.modal-header,.modal-footer,.dashboard-row,th,td) {border-color:var(--studio-line)!important;}
+body[data-design="studio"] #dashboard .dashboard-hero {background:none!important;border:0!important;padding:0!important;box-shadow:none!important;}
+body[data-design="studio"] #dashboard .dashboard-hero::before {display:none!important;}
+body[data-design="studio"] #dashboard .dashboard-welcome {background:linear-gradient(115deg,#32121f,#1a1016 75%)!important;border:1px solid #673044!important;border-radius:16px!important;padding:32px!important;}
+body[data-design="studio"] #dashboard .dashboard-welcome h2 {font-size:clamp(32px,3.5vw,46px)!important;letter-spacing:-1.7px!important;}
+body[data-design="studio"] #dashboard .dashboard-welcome p {color:#d0b7c2!important;}
+body[data-design="studio"] .health-pill {color:#ff9aac!important;background:none!important;}
+body[data-design="studio"] .health-pill i {color:#ff647c!important;animation:none!important;}
+body[data-design="studio"] #dashboard .dashboard-card {position:relative;overflow:hidden;transition:border-color .18s!important;}
+body[data-design="studio"] #dashboard .dashboard-card::after {content:'';position:absolute;left:22px;right:22px;bottom:0;height:2px;background:linear-gradient(90deg,#e33b58,transparent);}
+body[data-design="studio"] #dashboard .dashboard-card:hover {border-color:#784153!important;transform:none!important;}
+body[data-design="studio"] #dashboard .dashboard-card .icon {background:#321822!important;color:#ff8296!important;border:1px solid #613040!important;border-radius:10px!important;width:36px!important;height:36px!important;}
+body[data-design="studio"] #dashboard .dashboard-card strong {color:#fff6fa!important;font-variant-numeric:tabular-nums;}
+body[data-design="studio"] :is(.btn,.dash-action,.mini-btn,.gc-view-button) {border-radius:9px!important;min-height:42px!important;font-weight:600!important;border-color:#4a303d!important;background:#261a22!important;color:#f1dce5!important;box-shadow:none!important;text-decoration:none!important;}
+body[data-design="studio"] :is(.btn-primary,.dash-action.primary,.hero-button.primary),body.marketing :is(.btn--primary,.auth-submit) {background:linear-gradient(135deg,#e63b54,#c92342)!important;color:#fff!important;border:1px solid #f25a70!important;box-shadow:0 4px 16px #a5193333!important;}
+body[data-design="studio"] :is(.btn-primary,.dash-action.primary)::after {display:none!important;}
+body[data-design="studio"] .btn-danger {background:#34151c!important;border-color:#80404e!important;color:#ffa4b2!important;}
+body[data-design="studio"] :is(.btn,.dash-action):hover:not(:disabled) {translate:none!important;filter:brightness(1.14);}
+body[data-design="studio"] :is(input:not([type=checkbox]):not([type=radio]):not([type=range]),textarea,select),body.marketing .input-shell input {background:#100c0f!important;border:1px solid #503743!important;color:#f9edf3!important;border-radius:9px!important;min-height:44px;box-shadow:none!important;}
+body[data-design="studio"] :is(input,textarea)::placeholder,body.marketing input::placeholder {color:#a18d98!important;opacity:1;}
+body[data-design="studio"] :is(input,textarea,select):focus,body.marketing .input-shell input:focus {border-color:#f0657c!important;box-shadow:0 0 0 3px #e5395026!important;}
+body[data-design="studio"] :is(input[type=checkbox],input[type=radio],input[type=range]) {accent-color:#e53950!important;}
+html body :is(button,a,input,select,textarea,summary):focus-visible {outline:2px solid #ff95a7!important;outline-offset:3px!important;}
+body[data-design="studio"] :is(th,.logs,.gc-log-list,.gc-session,.gc-task-meta span,.clone-editor-toggle) {background:#1e151b!important;color:#c9b5bf!important;border-color:#422b37!important;}
+body[data-design="studio"] tr:hover td {background:#25171f!important;}
+body[data-design="studio"] :is(.info-box,.alert-info,.gc-note,.gc-explanation,.gv-note,.wa-note,.extraction-note) {background:#28161f!important;border-color:#663045!important;color:#dec0ce!important;}
+body[data-design="studio"] :is(.gc-view-button.active,.gc-view-button[aria-selected=true],.gc-session:has(input:checked),.plan-card.featured,.plan-card.popular) {background:#321520!important;border-color:#e25471!important;color:#ffe8ef!important;}
+body[data-design="studio"] :is(.gc-section-icon,.gc-step-number,.clone-editor-mark,.clone-editor-section-title>span) {color:#ff8da3!important;background:#3a1826!important;border-color:#713448!important;}
+body[data-design="studio"] .ui-energy-header {border-color:#683044!important;}
+body[data-design="studio"] .ui-energy-header>.ui-energy-field {background:linear-gradient(115deg,#e5395018,transparent 45%,#ad244c18)!important;opacity:.6;}
+body[data-design="studio"] .badge {background:#bd2845!important;color:#fff!important;}
+body[data-design="studio"] .tab-content {min-width:0;}
+body[data-design="studio"] .tab-content :is(h3,h4,label) {color:#f1dfe8;}
+body[data-design="studio"] .tab-content :is(p,small) {line-height:1.65;}
+body.marketing {--bg:#0b090a;--surface:#171215;--ink:#faf5f7;--muted:#baabb3;--accent:#ff7789;--action:#df3049;--action-ink:#fff;}
+body.marketing :is(.nav,.resources,.access-section,.marketing-footer) {background:#100c0f!important;border-color:#3c2532!important;}
+body.marketing .hero {background:#0b090a!important;}
+body.marketing .hero>.ui-energy-field {background:radial-gradient(ellipse at 25% 30%,#ab1f4533,transparent 60%),linear-gradient(135deg,#280e1a,transparent)!important;}
+body.marketing :is(.product-ground,.product-window,.resource-card,.auth-card,.auth-panel,.plan-card) {background:#191117!important;border:1px solid #4b293b!important;box-shadow:0 18px 60px #0004!important;border-radius:16px!important;}
+body.marketing :is(.hero__lead,.section-intro>p:last-child,.resource-card p,.access-copy>p,.auth-header p,.product-heading,.input-shell label) {color:#cdb8c3!important;}
+body.marketing :is(h1,h2,h3,.nav__logo,.auth-header h3,.auth-field label) {color:#fff0f6!important;}
+body.marketing :is(.brand-symbol,.resource-icon,.hero-kicker,.auth-tab.active,.password-toggle) {color:#ff8fa5!important;}
+body.marketing .auth-tab[aria-selected=true] {background:#4a1d30!important;color:#fff!important;}
+body.marketing .workflow-section {background:#23101a!important;--bg:#23101a;--ink:#fff0f6;--muted:#cbb0bf;--accent:#ff8fa5;}
+body.marketing .btn {border-radius:9px!important;}
+body.marketing .btn:not(.btn--primary) {border-color:#694052!important;color:#f3d4e3!important;}
+body.marketing .brand-caption {color:#b8a0ac!important;border-color:#553044!important;}
+@media(max-width:720px) {
+ body[data-design="studio"] #dashboard .dashboard-welcome {padding:24px 20px!important;}
+ body[data-design="studio"] :is(.content-header,.gc-workspace-header) {gap:14px!important;flex-wrap:wrap;}
+ body[data-design="studio"] :is(.card,.dashboard-panel) {padding:18px!important;}
+ body[data-design="studio"] .theme-select {width:140px!important;font-size:12px!important;}
+ body[data-design="studio"] .tab-content :is(.form-row,.form-grid) {grid-template-columns:minmax(0,1fr)!important;}
+ body[data-design="studio"] .tab-content .form-group {min-width:0;}
+ body.marketing .product-ground {padding:16px 12px 0!important;}
+}
+@media(prefers-reduced-motion:reduce) {
+ html {scroll-behavior:auto!important;}
+ body *,body *::before,body *::after {animation:none!important;transition:none!important;}
+}
+/* Final component details: public previews, authentication and plan actions. */
+body[data-design="studio"] :is(.sidebar-brand,.menu-section-title) {background:transparent!important;}
+body[data-design="studio"] #dashboard .dashboard-grid .dashboard-card .icon {background:#351925!important;color:#ff8da3!important;border-color:#643146!important;}
+body[data-design="studio"] :is(.quick-stat,.app-footer,.footer-pill) {background:#1d131a!important;border-color:#49303e!important;}
+body[data-design="studio"] :is(.quick-stat i,.dash-chart-heading>span) {color:#ff94a9!important;}
+body[data-design="studio"] .dash-chart-heading>span {background:#3a1827!important;border:1px solid #633044;}
+body.marketing :is(.product-bar,.product-sidebar,.auth-tabs) {background:#241720!important;border-color:#4b2d3d!important;color:#cdb4c2!important;}
+body.marketing :is(.product-bar>span:first-child,.product-nav,.preview-step,.preview-step strong,.preview-step>span,.auth-form label,.auth-eyebrow,.product-main .t-label,.resource-tags span) {color:#d9becd!important;}
+body.marketing .product-nav.selected {background:#4a1c2f!important;color:#ffbecd!important;}
+body.marketing .step-icon {background:#461c30!important;color:#ff9cb1!important;}
+body.marketing .preview-step {border-color:#573446!important;}
+body.marketing .resource-card {padding:26px!important;}
+body.marketing .resource-tags span {border-color:#61364c!important;background:#301723!important;}
+body.marketing .auth-tab {color:#c2a8b6!important;background:transparent!important;}
+body.marketing .input-shell input {padding:12px 44px!important;}
+body.marketing .input-shell>svg {color:#b89aa9!important;}
+body.marketing .public-plans {background:#100c0f!important;}
+body.marketing :is(.plan-button,.plan-cta,.plan-card .btn) {background:#3a1c2b!important;border-color:#7c3b54!important;color:#ffe1ec!important;}
+body.marketing .plan-card.featured :is(.plan-button,.plan-cta,.btn) {background:#ce294b!important;}
+body.marketing .workflow-section.mo-wh .mo-w {color:#c5a3b4!important;}
+body.marketing .workflow-section.mo-wh .mo-w.is-on {color:#fff0f6!important;}
+body.marketing .spatial-scene,body.marketing .plan-visual {filter:hue-rotate(125deg) saturate(.8);}
+body.marketing .plan-card .dash-action {background:#351b29!important;border-color:#71374f!important;color:#ffe0ed!important;}
+body.marketing .plan-card--featured .dash-action.primary {background:#d32d4d!important;border-color:#ff6f8b!important;}
+body.marketing .plan-emblem {filter:hue-rotate(125deg) saturate(.8);}
+body[data-design="studio"] #comingSoon :is(.gc-note,.gc-explanation,.gc-workspace-header,.gc-panel,.gc-session) {background:var(--studio-panel)!important;border-color:var(--studio-line)!important;color:#cdb4c1!important;}
+body[data-design="studio"] #comingSoon :is(.gc-section-icon,.gc-step-heading>span) {color:#ff8fa5!important;}
+body[data-design="studio"] #comingSoon .gc-session:has(input:checked) {background:#381927!important;border-color:#f0657c!important;}
+body[data-design="studio"] #comingSoon input[type=checkbox] {accent-color:#e53950!important;}

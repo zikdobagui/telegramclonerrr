@@ -31,13 +31,13 @@ export function createEnergyField(header) {
         dot.x = (dot.x + dot.vx * dt + 1) % 1;
         dot.y = (dot.y + dot.vy * dt + 1) % 1;
         ctx.beginPath(); ctx.arc(dot.x * width, dot.y * height, dot.size, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(113,199,255,0.65)'; ctx.fill();
+        ctx.fillStyle = 'rgba(255,100,119,0.65)'; ctx.fill();
       }
       for (let i = 0; i < dots.length; i++) for (let j = i + 1; j < dots.length; j++) {
         const a = dots[i], b = dots[j];
         const distance = Math.hypot((a.x - b.x) * width, (a.y - b.y) * height);
         if (distance > (marketing ? 200 : 140)) continue;
-        ctx.strokeStyle = `rgba(99,165,255,${(1 - distance / (marketing ? 200 : 140)) * 0.2})`;
+        ctx.strokeStyle = `rgba(239,65,89,${(1 - distance / (marketing ? 200 : 140)) * 0.2})`;
         ctx.beginPath(); ctx.moveTo(a.x * width, a.y * height); ctx.lineTo(b.x * width, b.y * height); ctx.stroke();
       }
     },

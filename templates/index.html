@@ -10,7 +10,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="TG Auto">
     <meta name="mobile-web-app-capable" content="yes">
-    <meta name="theme-color" content="#090b10">
+    <meta name="theme-color" content="#0b090a">
     <meta name="description" content="Sistema profissional de automação para Telegram com interface web moderna">
     
     <!-- Manifest -->
@@ -44,6 +44,7 @@
 <!-- 🎨 Design Profissional -->
 <link rel="stylesheet" href="{{ url_for('static', filename='design-professional.css') }}?v=1.0">
 <link rel="stylesheet" href="{{ url_for('static', filename='enhancements-ui.css') }}?v=1.0">
+<link rel="stylesheet" href="{{ url_for('static', filename='crimson.css') }}?v=20261217-1">
 </head>
 <body data-design="studio">
 <a class="workspace-skip" href="#workspace-main">Pular para o conteúdo</a>
@@ -178,8 +179,8 @@
                     <div class="theme-control">
                         <label for="theme-select">Tema</label>
                         <select id="theme-select" class="theme-select" onchange="setPanelTheme(this.value)">
-                            <option value="dark">Escuro · Grafite</option>
-                            <option value="ocean">Escuro · Oceano</option>
+                            <option value="dark">Preto · Crimson</option>
+                            <option value="ocean">Preto · Bordô</option>
                         </select>
                     </div>
                     <button aria-label="Sair da conta" class="profile-logout" onclick="logout()" type="button" title="Sair">

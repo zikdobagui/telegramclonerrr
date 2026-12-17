@@ -58,7 +58,7 @@ function boot() {
       host.className = 'ui-shiny-host';
       node.replaceWith(host);
       const root = createRoot(host);
-      flushSync(() => root.render(<ShinyText text={text} color={color} shineColor="#c3efff" trigger="loop" speed={2.4} delay={1.8} shineWidth={55} />));
+      flushSync(() => root.render(<ShinyText text={text} color={color} shineColor="#ffd5db" trigger="loop" speed={2.4} delay={1.8} shineWidth={55} />));
       roots.set(host, { root, text });
     }
   }
@@ -73,7 +73,7 @@ function boot() {
     host.setAttribute('aria-hidden', 'true');
     surface.append(host);
     const root = createRoot(host);
-    flushSync(() => root.render(<SpotlightCard className="ui-spotlight" intensity={0.25} borderGlow={0.5} spotlightColor="#79bcff" spotlightSize={360} proximity={60} flare={true} ambient={surface.matches('.dashboard-welcome,.gc-workspace-header,.hero__window')} style={{ '--spotlight-card-surface': 'transparent', '--spotlight-card-shadow': 'none' }} />));
+    flushSync(() => root.render(<SpotlightCard className="ui-spotlight" intensity={0.25} borderGlow={0.5} spotlightColor="#ff6475" spotlightSize={360} proximity={60} flare={true} ambient={surface.matches('.dashboard-welcome,.gc-workspace-header,.hero__window')} style={{ '--spotlight-card-surface': 'transparent', '--spotlight-card-shadow': 'none' }} />));
     roots.set(host, { root, surface });
   }
 
