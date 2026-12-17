@@ -1164,6 +1164,12 @@
                 </small>
             </div>
         
+        <div class="extract-private-id-box">
+            <label><input type="checkbox" id="extract-hidden-members">
+                <span>Extrair membros de grupos com lista oculta</span></label>
+            <small>Use uma sessão com permissão para visualizar os participantes, como uma conta administradora.
+                O Telegram precisa autorizar o acesso; sem permissão, a extração informará o motivo.</small>
+        </div>
         <div class="form-group extract-batches-panel">
             <label for="split-batches">Dividir em lotes</label>
             <p class="info">
@@ -1232,7 +1238,8 @@
             <div id="extract-logs" class="logs"></div>
         </details>
         <div class="extract-results">
-            <h3>Arquivos extraídos</h3>
+            <h3>Arquivos da extração mais recente</h3>
+            <p class="info">O arquivo completo contém os membros únicos. Cada lote contém apenas sua parte; o índice contém referências aos arquivos.</p>
             <div class="workflow-actions">
                 <button type="button" class="btn btn-secondary" onclick="downloadExport()">Baixar exportação completa</button>
                 <button type="button" class="btn btn-secondary" onclick="listBatchFiles()">Baixar lotes e arquivos por grupo</button>
@@ -1243,7 +1250,7 @@
         <div id="batch-files-list" class="workflow-output" style="margin-top: 20px; display: none;">
             <hr style="border: 1px solid rgba(59, 130, 246, 0.2); margin: 20px 0;">
             <h3 style="color: #3b82f6; margin-bottom: 15px;">
-                <i class="fas fa-folder-open"></i> Arquivos de Lotes Disponíveis
+                <i class="fas fa-folder-open"></i> Lotes da extração mais recente
             </h3>
             <div id="batch-files-content"></div>
         </div>

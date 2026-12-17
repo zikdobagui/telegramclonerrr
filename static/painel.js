@@ -1394,6 +1394,7 @@ async function extractMembersList() {
         photo: document.getElementById('filter-photo')?.checked || false,
         username: document.getElementById('filter-username')?.checked || false,
         phone: document.getElementById('filter-phone')?.checked || false,
+        include_hidden: document.getElementById('extract-hidden-members')?.checked || false,
         private_id_mode: document.getElementById('extract-private-id-mode')?.checked || false
     };
 
@@ -1500,7 +1501,7 @@ function downloadExport() {
 // Listar arquivos de lotes
 async function listBatchFiles() {
     try {
-        const response = await fetch('/api/members/batches');
+        const response = await fetch('/api/members/batches', {cache: 'no-store'});
         const data = await response.json();
         
         if (data.success && ((data.extractions && data.extractions.length > 0) || (data.list_extractions && data.list_extractions.length > 0))) {
@@ -1513,7 +1514,7 @@ async function listBatchFiles() {
                 html += `
                     <div class="card" style="margin-bottom: 15px; background: rgba(16, 185, 129, 0.08);">
                         <h4 style="color: #6ee7b7; margin-bottom: 10px;">
-                            <i class="fas fa-list"></i> Extração por lista ${idx + 1}
+                            <i class="fas fa-list"></i> Última extração por lista
                         </h4>
                         <p style="color: #94a3b8; margin-bottom: 15px;">
                             ${extraction.total_groups} grupo(s) · ${extraction.total_members || 0} registros no total (pode haver membros repetidos entre grupos). Importe o índice neste login para carregar todos os arquivos; um arquivo de grupo contém apenas os membros daquele grupo.
@@ -1548,10 +1549,10 @@ async function listBatchFiles() {
                 html += `
                     <div class="card" style="margin-bottom: 15px; background: rgba(30, 41, 59, 0.5);">
                         <h4 style="color: #3b82f6; margin-bottom: 10px;">
-                            <i class="fas fa-calendar"></i> Extração ${idx + 1} - ${formattedDate} às ${formattedTime}
+                            <i class="fas fa-calendar"></i> Última extração - ${formattedDate} às ${formattedTime}
                         </h4>
                         <p style="color: #94a3b8; margin-bottom: 15px;">
-                            <i class="fas fa-layer-group"></i> ${extraction.batches.length} lotes criados
+                            <i class="fas fa-layer-group"></i> ${extraction.batches.length} lotes · ${(extraction.total_members || 0).toLocaleString('pt-BR')} membros no conjunto
                         </p>
                 `;
                 
@@ -1560,7 +1561,7 @@ async function listBatchFiles() {
                     html += `
                         <div style="margin-bottom: 10px;">
                             <button class="btn btn-primary" onclick="downloadBatchFile('${extraction.index_file}')" style="width: 100%;">
-                                <i class="fas fa-file-alt"></i> Baixar Arquivo Índice (${extraction.index_file})
+                                <i class="fas fa-file-alt"></i> Baixar índice dos lotes (referências aos arquivos)
                             </button>
                         </div>
                     `;
@@ -1582,7 +1583,7 @@ async function listBatchFiles() {
                     html += `
                         <button class="btn btn-info" onclick="downloadBatchFile('${batch.filename}')" style="font-size: 12px;">
                             <i class="fas fa-file-download"></i> Baixar lote ${batch.batch_number}/${batch.total_batches}
-                            <br><small>(${batch.size_mb} MB)</small>
+                            <br><small>${(batch.member_count || 0).toLocaleString('pt-BR')} membros · ${batch.size_mb} MB</small>
                         </button>
                     `;
                 });
@@ -2570,7 +2571,8 @@ socket.on('progress', (data) => {
 });
 
 socket.on('extraction_complete', (data) => {
-    setExtractionState('idle', `Concluída · ${data.count} registros`);
+    listBatchFiles();
+    setExtractionState('idle', `Concluída · ${data.count} membros no arquivo completo`);
     window.extractionCancelling = false;
     if (data.list) {
         const completedGroups = (data.files || []).length;
@@ -2580,7 +2582,7 @@ socket.on('extraction_complete', (data) => {
         const uniqueCount = Number.isInteger(data.unique_count) ? data.unique_count : data.count;
         const repeatedCount = Number.isInteger(data.repeated_records) ? data.repeated_records : Math.max(0, data.count - uniqueCount);
         addLog('extract-logs', `✅ Resumo: ${(data.files || []).length} grupos concluídos.`, 'success');
-        addLog('extract-logs', `👥 ${data.count.toLocaleString('pt-BR')} registros somados · ${uniqueCount.toLocaleString('pt-BR')} pessoas únicas.`, 'success');
+        addLog('extract-logs', `👥 ${(data.record_count ?? data.count).toLocaleString('pt-BR')} registros somados · ${uniqueCount.toLocaleString('pt-BR')} pessoas únicas.`, 'success');
         if (repeatedCount) addLog('extract-logs', `🔁 ${repeatedCount.toLocaleString('pt-BR')} registros são repetições de pessoas presentes em mais de um grupo.`, 'info');
         addLog('extract-logs', `📁 Para importar todos os grupos, use o índice ${data.index_file}.`, 'info');
         showNotification(`Extração concluída: ${(data.files || []).length} grupos, ${uniqueCount.toLocaleString('pt-BR')} pessoas únicas.`, 'success');

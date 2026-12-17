@@ -31,7 +31,7 @@ def run():
     @app.route('/')
     def page():
         links = ''.join(f'<link rel="stylesheet" href="/static/{name}.css">' for name in
-                        ['style', 'studio', 'refined', 'workspace', 'dark', 'motion-plans', 'spatial', 'group_visibility', 'extraction'])
+                        ['estilos-base', 'painel-estrutura', 'studio', 'refined', 'painel-layout', 'dark', 'motion-plans', 'spatial', 'group_visibility', 'extraction'])
         return ('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">'
                 + styles + links + '<link rel="stylesheet" href="/static/ui/interface.css"></head><body data-design="studio"><a href="#groupVisibility" data-tab="groupVisibility">Membros visíveis</a>'
                 '<main style="padding:24px;max-width:1200px;margin:auto">' + extraction + render_template('group_visibility.html')
@@ -50,10 +50,14 @@ def run():
                 "\"service-session-option selected\"><input type=radio checked><div><strong>Sessão de exemplo</strong>"
                 "<small>@exemplo</small></div><span class=service-session-status>Livre</span></div>'")
             source = (ROOT / 'static/painel.js').read_text(encoding='utf-8')
-            handler = source.split('function extractMembersList()')[1].split('// Download exportação')[0]
-            page.add_script_tag(content='window.sent=null;const socket={emit:(name,payload)=>window.sent=payload};function showNotification(){};function extractMembersList()' + handler)
+            handler = source.split('function parseExtractGroupList(text)')[1].split('// Download exportação')[0]
+            page.add_script_tag(content='window.sent=null;const socket={emit:(name,payload)=>window.sent=payload};const selectedExtractSessionIndexes=new Set([0]);const extractSessionRows=[{index:0,disabled:false}];async function checkExtractSessionHealth(){return "active"};function showNotification(){};function parseExtractGroupList(text)' + handler)
             page.locator('#extract-group-list').fill('\n'.join(f'https://t.me/group_{index}' for index in range(125)))
+            page.locator('.extract-options > summary').click()
+            page.locator('#extract-hidden-members').check()
             page.locator('[onclick="extractMembersList()"]').click()
+            page.wait_for_function('window.sent !== null')
+            assert page.evaluate('window.sent.filters.include_hidden') is True
             assert page.evaluate('window.sent.group_links.length') == 125
             page.screenshot(path=str(ROOT / '.runtime/extraction-desktop.png'), full_page=True)
             page.set_viewport_size({'width': 390, 'height': 844})

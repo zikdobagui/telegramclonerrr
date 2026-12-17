@@ -3008,7 +3008,22 @@ def list_batch_files():
         })
 
     list_extractions.sort(key=lambda x: x['timestamp'], reverse=True)
-    
+    # A execução mais recente reúne seus grupos e lotes, sem trazer o histórico.
+    complete = load_json_file(os.path.join(paths['data_dir'], 'members_export.json'), {})
+    complete_timestamp = complete.get('extraction_timestamp')
+    candidates = [item['timestamp'] for item in result + list_extractions]
+    if complete_timestamp:
+        candidates.append(complete_timestamp)
+    latest = max((value for value in candidates
+                  if re.fullmatch(r'\d{8}_\d{6}', value)), default=None)
+    result = [item for item in result if item['timestamp'] == latest]
+    list_extractions = [item for item in list_extractions if item['timestamp'] == latest]
+    for extraction in result:
+        for batch in extraction['batches']:
+            payload = load_json_file(os.path.join(paths['data_dir'], batch['filename']), {})
+            batch['member_count'] = len(payload.get('members', []))
+        extraction['total_members'] = sum(batch['member_count'] for batch in extraction['batches'])
+
     return jsonify({
         'success': True,
         'extractions': result,
@@ -3479,17 +3494,12 @@ def handle_extract_members_list(data):
                     'files': created_files
                 }, f, indent=4, ensure_ascii=False)
 
-            total_records = sum(item['total_members'] for item in created_files)
-            unique_members = deduplicate_members([
-                member
-                for item in created_files
-                for member in load_members_from_file(os.path.join(paths['data_dir'], item['filename']))
-            ])
+            exporter = MemberExtractor(api_id, api_hash, paths['data_dir'])
+            unique_members, total_records = exporter.export_group_files_to_file(created_files, timestamp=timestamp)
             unique_count = len(unique_members)
             if split_batches > 1:
                 if cancel_event.is_set():
                     raise InterruptedError('Extração cancelada pelo usuário.')
-                exporter = MemberExtractor(api_id, api_hash, paths['data_dir'])
                 batch_files, _ = exporter.export_batches_to_files(
                     unique_members, 'Extração por lista', split_batches,
                     timestamp=timestamp, mixed_sources=True
@@ -3505,7 +3515,8 @@ def handle_extract_members_list(data):
             index_payload['repeated_records_across_groups'] = repeated_records
             atomic_write_json(index_path, index_payload)
             emit_to_user('extraction_complete', {
-                'count': sum(item['total_members'] for item in created_files),
+                'count': unique_count,
+                'record_count': total_records,
                 'list': True,
                 'unique_count': unique_count,
                 'repeated_records': repeated_records,
@@ -3517,7 +3528,7 @@ def handle_extract_members_list(data):
                 process_id,
                 username=current_username,
                 status='completed',
-                message=f'Extração concluída: {sum(item["total_members"] for item in created_files)} membro(s).'
+                message=f'Extração concluída: {unique_count} membros únicos no arquivo completo.'
             )
         except Exception as e:
             cancelled = cancel_event.is_set() or isinstance(e, InterruptedError)

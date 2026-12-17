@@ -438,6 +438,9 @@ class MemberExtractor:
             if self.progress_callback:
                 self.progress_callback('success', f'📊 Grupo: {group.title}')
             
+            if filters.get('include_hidden'):
+                await self._check_hidden_participants_access(client, group)
+
             # Pega lista de admins e dono
             if self.progress_callback:
                 self.progress_callback('info', '🔍 Identificando admins e dono...')
@@ -533,7 +536,7 @@ class MemberExtractor:
                 count = len(all_participants)
                 
                 if self.progress_callback:
-                    self.progress_callback('info', f'✅ Método 1 completo: {len(all_participants)} membros')
+                    self.progress_callback('info', f'Método 1: {len(all_participants)} contas recebidas antes dos filtros')
                 
                 # Se pegou menos de 10k, já tem todos
                 if len(all_participants) < 10000:
@@ -570,7 +573,7 @@ class MemberExtractor:
                             pass
                     
                     if self.progress_callback:
-                        self.progress_callback('success', f'✅ Extração completa! Total: {len(all_participants)} membros')
+                        self.progress_callback('success', f'Coleta recebida: {len(all_participants)} contas antes dos filtros')
                     
             except Exception as e:
                 if isinstance(e, InterruptedError) or self.cancel_event.is_set():
@@ -667,6 +670,19 @@ class MemberExtractor:
                 if temporary_session is not None:
                     temporary_session.cleanup()
     
+    async def _check_hidden_participants_access(self, client, group):
+        """Use the authorized participant list; do not infer hidden identities."""
+        from telethon.tl.functions.channels import GetFullChannelRequest
+        from telethon.tl.types import Channel
+        if not isinstance(group, Channel):
+            return
+        response = await client(GetFullChannelRequest(group))
+        full = response.full_chat
+        if getattr(full, 'participants_hidden', False) and not getattr(full, 'can_view_participants', False):
+            raise RuntimeError('A lista de membros está oculta e esta sessão não tem permissão para visualizá-la. Selecione uma sessão administradora com acesso aos participantes.')
+        if self.progress_callback:
+            self.progress_callback('info', 'Lista de participantes autorizada para esta sessão. Serão exportados somente os membros retornados pelo Telegram.')
+
     def save_members(self, members):
         """Salva membros extraídos"""
         atomic_write_json(self.members_file, members)
@@ -736,18 +752,19 @@ class MemberExtractor:
         members = self.load_members()
         return [m for m in members if not m.get('added', False)]
     
-    def export_to_file(self, members, group_name, group_link=None):
+    def export_to_file(self, members, group_name, group_link=None, *, timestamp=None, mixed_sources=False):
         """Exporta membros para arquivo JSON"""
         from datetime import datetime
         
         export_data = {
             'group_name': group_name,
             'source_group_link': group_link,  # Salva o link do grupo de origem
-            'source_group_id': members[0].get('source_group_id') if members else None,
-            'source_group_access_hash': members[0].get('source_group_access_hash') if members else None,
-            'extracted_by_user_id': members[0].get('extracted_by_user_id') if members else None,
+            'source_group_id': members[0].get('source_group_id') if members and not mixed_sources else None,
+            'source_group_access_hash': members[0].get('source_group_access_hash') if members and not mixed_sources else None,
+            'extracted_by_user_id': members[0].get('extracted_by_user_id') if members and not mixed_sources else None,
             'extracted_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'total_members': len(members),
+            'extraction_timestamp': timestamp or datetime.now().strftime('%Y%m%d_%H%M%S'),
             'members': members
         }
         
@@ -761,6 +778,24 @@ class MemberExtractor:
         
         return export_file
     
+    def export_group_files_to_file(self, files, *, timestamp):
+        """Publish the exact unique records from this run's persisted group files."""
+        records, unique, seen = 0, [], set()
+        for item in files:
+            with open(os.path.join(self.data_dir, item['filename']), encoding='utf-8') as source:
+                payload = json.load(source)
+            members = payload['members']
+            if len(members) != item['total_members'] or payload['total_members'] != len(members):
+                raise ValueError(f"Contagem inconsistente no arquivo {item['filename']}")
+            records += len(members)
+            for member in members:
+                key = str(member['id'])
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(member)
+        self.export_to_file(unique, 'Extração por lista', timestamp=timestamp, mixed_sources=True)
+        return unique, records
+
     def split_members_into_batches(self, members, batch_count):
         """
         Divide membros em lotes (batches)
@@ -829,6 +864,7 @@ class MemberExtractor:
                 'batch_number': i,
                 'total_batches': len(batches),
                 'batch_size': len(batch),
+                'total_members': len(batch),
                 'total_members_extracted': len(members),
                 'members': batch
             }
