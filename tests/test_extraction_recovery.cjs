@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync('static/script.js', 'utf8');
+const source = fs.readFileSync('static/painel.js', 'utf8');
 const block = source.slice(source.indexOf('// The server owns the job;'), source.indexOf('\n// Helpers', source.indexOf('// The server owns the job;')));
 const elements = Object.fromEntries(['extract-status', 'extract-logs', 'extract-warning-count', 'extract-details'].map(id => [id, {innerHTML: '', textContent: ''}]));
 const handlers = {};

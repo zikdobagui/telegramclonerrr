@@ -90,6 +90,7 @@ def run():
                 second_frame = page.locator('.dashboard-welcome').screenshot(path=str(artifacts / f'dashboard-{width}-b.png'))
                 assert first_frame != second_frame, 'Dashboard motion must be visible even without a hover'
 
+                page.screenshot(path=str(artifacts / f'overview-{width}.png'), full_page=True)
                 tabs = page.locator('.menu-item[data-tab]').evaluate_all('(nodes) => [...new Set(nodes.map(n => n.dataset.tab))]')
                 visited = []
                 for tab in tabs:

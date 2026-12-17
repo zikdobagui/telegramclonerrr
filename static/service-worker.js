@@ -1,8 +1,8 @@
-const CACHE_NAME = 'tg-auto-20261205-brand';
+const CACHE_NAME = 'tg-auto-20261217-painel';
 const urlsToCache = [
   '/',
-  '/static/style.css',
-  '/static/script.js',
+  '/static/estilos-base.css',
+  '/static/painel.js',
   '/static/manifest.json',
   'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css',
   'https://cdn.socket.io/4.5.4/socket.io.min.js'

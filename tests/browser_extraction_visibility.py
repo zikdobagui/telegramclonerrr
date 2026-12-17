@@ -49,7 +49,7 @@ def run():
             page.locator('#extract-session-list').evaluate("element => element.innerHTML='<div class="
                 "\"service-session-option selected\"><input type=radio checked><div><strong>Sessão de exemplo</strong>"
                 "<small>@exemplo</small></div><span class=service-session-status>Livre</span></div>'")
-            source = (ROOT / 'static/script.js').read_text(encoding='utf-8')
+            source = (ROOT / 'static/painel.js').read_text(encoding='utf-8')
             handler = source.split('function extractMembersList()')[1].split('// Download exportação')[0]
             page.add_script_tag(content='window.sent=null;const socket={emit:(name,payload)=>window.sent=payload};function showNotification(){};function extractMembersList()' + handler)
             page.locator('#extract-group-list').fill('\n'.join(f'https://t.me/group_{index}' for index in range(125)))
