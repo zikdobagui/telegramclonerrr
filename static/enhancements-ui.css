@@ -1,0 +1,634 @@
+/* ========================================
+   MELHORIAS ADICIONAIS DE INTERFACE
+   ======================================== */
+
+/* ========================================
+   MELHORIAS NO DASHBOARD
+   ======================================== */
+
+.dashboard-hero {
+    background: linear-gradient(135deg, rgba(0, 102, 255, 0.1) 0%, rgba(139, 92, 246, 0.1) 100%);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    border-radius: 20px;
+    padding: 32px;
+    margin-bottom: 32px;
+    position: relative;
+    overflow: hidden;
+}
+
+.dashboard-hero::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background:
+        radial-gradient(circle at 20% 50%, rgba(0, 102, 255, 0.1) 0%, transparent 50%),
+        radial-gradient(circle at 80% 80%, rgba(139, 92, 246, 0.1) 0%, transparent 50%);
+    pointer-events: none;
+}
+
+.dashboard-hero > * {
+    position: relative;
+    z-index: 1;
+}
+
+.dashboard-welcome {
+    margin-bottom: 24px;
+}
+
+.health-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px;
+    background: rgba(0, 208, 132, 0.15);
+    border: 1px solid rgba(0, 208, 132, 0.4);
+    border-radius: 20px;
+    color: #00D084;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 16px;
+}
+
+.health-pill i {
+    color: #00D084;
+    animation: pulse 2s ease-in-out infinite;
+}
+
+.dashboard-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-top: 20px;
+}
+
+.dash-action {
+    padding: 11px 20px;
+    border-radius: 10px;
+    border: 1px solid rgba(0, 102, 255, 0.3);
+    background: rgba(0, 102, 255, 0.1);
+    color: #60A5FA;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.3s ease;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.dash-action:hover {
+    background: rgba(0, 102, 255, 0.2);
+    border-color: rgba(0, 102, 255, 0.5);
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(0, 102, 255, 0.2);
+}
+
+.dash-action.primary {
+    background: linear-gradient(135deg, #0066FF 0%, #0052CC 100%);
+    color: white;
+    border-color: rgba(0, 102, 255, 0.5);
+}
+
+.dash-action.primary:hover {
+    background: linear-gradient(135deg, #004FDD 0%, #003FB8 100%);
+}
+
+.dashboard-health {
+    background: rgba(15, 23, 42, 0.5);
+    border: 1px solid rgba(100, 116, 139, 0.3);
+    border-radius: 16px;
+    padding: 20px;
+    display: grid;
+    gap: 16px;
+}
+
+.dashboard-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 12px;
+    border-bottom: 1px solid rgba(100, 116, 139, 0.2);
+}
+
+.dashboard-row:last-child {
+    border-bottom: none;
+}
+
+.dashboard-row span {
+    color: #CBD5E1;
+    font-size: 13px;
+}
+
+.dashboard-row b {
+    color: #60A5FA;
+    font-weight: 600;
+}
+
+/* ========================================
+   GRID DO DASHBOARD MELHORADA
+   ======================================== */
+
+.dashboard-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 16px;
+    margin-bottom: 32px;
+}
+
+.dashboard-card {
+    position: relative;
+}
+
+.dashboard-card::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: linear-gradient(135deg, rgba(0, 102, 255, 0.05) 0%, transparent 100%);
+    border-radius: 16px;
+    pointer-events: none;
+}
+
+/* ========================================
+   MELHORIAS NOS PAINÉIS DE GRÁFICOS
+   ======================================== */
+
+.dash-chart-panel {
+    background: linear-gradient(135deg, rgba(0, 102, 255, 0.05) 0%, rgba(139, 92, 246, 0.05) 100%);
+    border: 1px solid rgba(0, 102, 255, 0.15);
+}
+
+.dash-chart-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+}
+
+.dash-chart-heading h3 {
+    margin: 0;
+    color: #E2E8F0;
+    font-size: 16px;
+}
+
+.dash-chart-heading span {
+    font-size: 11px;
+    padding: 4px 10px;
+    background: rgba(0, 102, 255, 0.2);
+    color: #60A5FA;
+    border-radius: 4px;
+    text-transform: uppercase;
+    font-weight: 600;
+}
+
+.dash-chart-caption {
+    color: #94A3B8;
+    font-size: 12px;
+    margin-top: 8px;
+}
+
+/* ========================================
+   MELHORIAS NAS ABAS (TABS)
+   ======================================== */
+
+.session-status-tabs {
+    display: flex;
+    gap: 8px;
+    border-bottom: 2px solid rgba(100, 116, 139, 0.3);
+    overflow-x: auto;
+    padding-bottom: 0;
+    margin-bottom: 24px;
+}
+
+.session-status-tab {
+    padding: 12px 16px;
+    background: none;
+    border: none;
+    color: #94A3B8;
+    font-weight: 600;
+    font-size: 13px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    position: relative;
+    transition: all 0.3s ease;
+    border-bottom: 2px solid transparent;
+    transform: translateY(2px);
+}
+
+.session-status-tab:hover {
+    color: #CBD5E1;
+}
+
+.session-status-tab.active {
+    color: #0066FF;
+    border-bottom-color: #0066FF;
+    transform: translateY(0);
+}
+
+.session-status-tab span {
+    background: rgba(0, 102, 255, 0.2);
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    min-width: 24px;
+    text-align: center;
+}
+
+.session-status-tab.active span {
+    background: #0066FF;
+    color: white;
+}
+
+/* ========================================
+   MELHORIAS NAS TABELAS
+   ======================================== */
+
+.sessions-table-head {
+    display: grid;
+    grid-template-columns: 60px 1fr 100px 1fr 1fr 120px;
+    gap: 16px;
+    padding: 14px 16px;
+    background: linear-gradient(135deg, rgba(0, 102, 255, 0.1) 0%, rgba(139, 92, 246, 0.05) 100%);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    border-radius: 10px 10px 0 0;
+    font-weight: 600;
+    font-size: 12px;
+    color: #CBD5E1;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 2px solid rgba(0, 102, 255, 0.3);
+}
+
+.sessions-list > div {
+    display: grid;
+    grid-template-columns: 60px 1fr 100px 1fr 1fr 120px;
+    gap: 16px;
+    padding: 14px 16px;
+    border-bottom: 1px solid rgba(100, 116, 139, 0.2);
+    align-items: center;
+    background: var(--bg-secondary);
+    transition: all 0.3s ease;
+}
+
+.sessions-list > div:hover {
+    background: rgba(0, 102, 255, 0.05);
+    border-left: 3px solid #0066FF;
+    padding-left: 13px;
+}
+
+/* ========================================
+   MELHORIAS NOS FORMULÁRIOS INLINE
+   ======================================== */
+
+.task-form-panel {
+    background: linear-gradient(135deg, var(--bg-secondary) 0%, rgba(0, 102, 255, 0.05) 100%);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
+}
+
+.task-form-panel-header {
+    padding: 20px;
+    border-bottom: 1px solid rgba(0, 102, 255, 0.2);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.task-form-panel-header span {
+    color: #E2E8F0;
+    font-weight: 600;
+}
+
+.task-form-panel-header small {
+    color: #94A3B8;
+    font-size: 12px;
+    display: block;
+    margin-top: 4px;
+}
+
+.task-form-panel-body {
+    padding: 24px;
+}
+
+/* ========================================
+   MELHORIAS NAS LINHAS DE ENTRADA
+   ======================================== */
+
+.task-inline-import {
+    background: rgba(0, 102, 255, 0.1);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    padding: 16px;
+    border-radius: 10px;
+    margin-bottom: 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.task-inline-import-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.task-inline-import-status {
+    padding: 8px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+    margin-top: 8px;
+}
+
+.task-inline-import-status.success {
+    background: rgba(0, 208, 132, 0.2);
+    color: #00D084;
+}
+
+.task-inline-import-status.error {
+    background: rgba(255, 71, 87, 0.2);
+    color: #FF4757;
+}
+
+/* ========================================
+   MELHORIAS NAS INFORMAÇÕES
+   ======================================== */
+
+.info {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    background: rgba(0, 102, 255, 0.1);
+    border-left: 3px solid #0066FF;
+    border-radius: 6px;
+    color: #CBD5E1;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.info i {
+    color: #0066FF;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+/* ========================================
+   MELHORIAS NO STATUS BOX
+   ======================================== */
+
+.status-box {
+    padding: 16px;
+    border-radius: 10px;
+    font-size: 13px;
+    margin-top: 12px;
+    display: none;
+}
+
+.status-box.show {
+    display: block;
+}
+
+.status-box.success {
+    background: rgba(0, 208, 132, 0.15);
+    border: 1px solid rgba(0, 208, 132, 0.3);
+    color: #00D084;
+}
+
+.status-box.error {
+    background: rgba(255, 71, 87, 0.15);
+    border: 1px solid rgba(255, 71, 87, 0.3);
+    color: #FF4757;
+}
+
+.status-box.warning {
+    background: rgba(255, 149, 0, 0.15);
+    border: 1px solid rgba(255, 149, 0, 0.3);
+    color: #FF9500;
+}
+
+.status-box.info {
+    background: rgba(0, 102, 255, 0.15);
+    border: 1px solid rgba(0, 102, 255, 0.3);
+    color: #60A5FA;
+}
+
+/* ========================================
+   MELHORIAS NOS LOGS
+   ======================================== */
+
+.logs {
+    background: rgba(15, 23, 42, 0.8);
+    border: 1px solid rgba(100, 116, 139, 0.3);
+    border-radius: 10px;
+    padding: 16px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    max-height: 300px;
+    overflow-y: auto;
+    color: #CBD5E1;
+    line-height: 1.6;
+}
+
+.logs > * {
+    margin-bottom: 8px;
+    padding: 6px 8px;
+    border-radius: 4px;
+}
+
+.logs .success {
+    color: #00D084;
+    background: rgba(0, 208, 132, 0.1);
+}
+
+.logs .error {
+    color: #FF4757;
+    background: rgba(255, 71, 87, 0.1);
+}
+
+.logs .warning {
+    color: #FF9500;
+    background: rgba(255, 149, 0, 0.1);
+}
+
+.logs .info {
+    color: #60A5FA;
+    background: rgba(0, 102, 255, 0.1);
+}
+
+/* ========================================
+   MELHORIAS NAS LISTAS DE PROCESSO
+   ======================================== */
+
+.process-list {
+    display: grid;
+    gap: 10px;
+}
+
+.process-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px;
+    background: rgba(0, 102, 255, 0.1);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    border-radius: 8px;
+    color: #CBD5E1;
+    font-size: 12px;
+}
+
+.process-item-name {
+    font-weight: 600;
+    color: #E2E8F0;
+}
+
+.process-item-status {
+    padding: 4px 10px;
+    background: rgba(0, 208, 132, 0.2);
+    color: #00D084;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+/* ========================================
+   MELHORIAS NAS BARRAS DE PROGRESSO
+   ======================================== */
+
+progress {
+    width: 100%;
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(100, 116, 139, 0.2);
+    border: 1px solid rgba(100, 116, 139, 0.3);
+    overflow: hidden;
+}
+
+progress::-webkit-progress-bar {
+    background: rgba(100, 116, 139, 0.2);
+    border-radius: 4px;
+}
+
+progress::-webkit-progress-value {
+    background: linear-gradient(90deg, #0066FF 0%, #00D084 100%);
+    border-radius: 4px;
+    box-shadow: 0 0 8px rgba(0, 102, 255, 0.5);
+}
+
+progress::-moz-progress-bar {
+    background: linear-gradient(90deg, #0066FF 0%, #00D084 100%);
+    border-radius: 4px;
+}
+
+/* ========================================
+   MELHORIAS NOS COMPONENTES DE SESSÃO
+   ======================================== */
+
+.session-mini-search {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    background: rgba(0, 102, 255, 0.1);
+    border: 1px solid rgba(0, 102, 255, 0.2);
+    border-radius: 8px;
+    margin-bottom: 12px;
+}
+
+.session-mini-search i {
+    color: #94A3B8;
+}
+
+.session-mini-search input {
+    background: transparent;
+    border: none;
+    color: #E2E8F0;
+    flex: 1;
+}
+
+.session-mini-search input::placeholder {
+    color: #94A3B8;
+}
+
+.session-mini-search input:focus {
+    outline: none;
+}
+
+/* ========================================
+   MELHORIAS NAS TRANSIÇÕES
+   ======================================== */
+
+.tab-content {
+    animation: slideInRight 0.3s ease-out;
+}
+
+@keyframes slideInRight {
+    from {
+        opacity: 0;
+        transform: translateX(10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
+/* ========================================
+   MELHORIAS RESPONSIVAS
+   ======================================== */
+
+@media (max-width: 1200px) {
+    .sessions-table-head,
+    .sessions-list > div {
+        grid-template-columns: 50px 1fr 80px 1fr 100px;
+    }
+}
+
+@media (max-width: 768px) {
+    .dashboard-grid {
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 12px;
+    }
+
+    .dashboard-hero {
+        padding: 20px;
+    }
+
+    .dashboard-actions {
+        flex-direction: column;
+    }
+
+    .dash-action {
+        width: 100%;
+        justify-content: center;
+    }
+
+    .session-status-tabs {
+        gap: 4px;
+    }
+
+    .session-status-tab {
+        padding: 10px 12px;
+        font-size: 11px;
+    }
+
+    .sessions-table-head,
+    .sessions-list > div {
+        grid-template-columns: 1fr;
+        gap: 8px;
+    }
+
+    .sessions-table-head span:not(:first-child),
+    .sessions-list > div > *:not(:first-child) {
+        display: none;
+    }
+}

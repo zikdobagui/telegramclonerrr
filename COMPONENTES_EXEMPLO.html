@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Componentes - Novo Design</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="static/design-professional.css?v=1.0">
+    <link rel="stylesheet" href="static/enhancements-ui.css?v=1.0">
+
+    <style>
+        body { padding: 32px; }
+        .section { margin-bottom: 48px; }
+        .section-title {
+            font-size: 24px;
+            margin-bottom: 24px;
+            padding-bottom: 12px;
+            border-bottom: 2px solid var(--border);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .component-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 16px;
+        }
+        .component-preview {
+            padding: 20px;
+            border: 1px solid var(--border);
+            border-radius: var(--radius-lg);
+            background: var(--bg-secondary);
+        }
+        .component-label {
+            font-size: 11px;
+            font-weight: 700;
+            color: var(--text-tertiary);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 12px;
+        }
+        code {
+            background: rgba(0, 102, 255, 0.1);
+            padding: 2px 6px;
+            border-radius: 4px;
+            color: #60A5FA;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+    <h1 style="text-align: center; margin-bottom: 32px;">
+        🎨 Galeria de Componentes - Novo Design
+    </h1>
+
+    <!-- BOTÕES -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-square"></i> Botões
+        </div>
+        <div class="component-grid">
+            <div class="component-preview">
+                <div class="component-label">Primário</div>
+                <button class="btn btn-primary">
+                    <i class="fas fa-plus"></i> Adicionar
+                </button>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Success</div>
+                <button class="btn btn-success">
+                    <i class="fas fa-check"></i> Confirmar
+                </button>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Warning</div>
+                <button class="btn btn-warning">
+                    <i class="fas fa-exclamation"></i> Avisar
+                </button>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Danger</div>
+                <button class="btn btn-danger">
+                    <i class="fas fa-trash"></i> Deletar
+                </button>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Secondary</div>
+                <button class="btn btn-secondary">
+                    <i class="fas fa-times"></i> Cancelar
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- BADGES -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-tag"></i> Badges
+        </div>
+        <div class="component-grid">
+            <div class="component-preview">
+                <div class="component-label">Primary</div>
+                <span class="badge badge-primary">Novo</span>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Success</div>
+                <span class="badge badge-success">Ativo</span>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Warning</div>
+                <span class="badge badge-warning">Pendente</span>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Danger</div>
+                <span class="badge badge-danger">Erro</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- STATUS INDICATORS -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-circle"></i> Status Indicators
+        </div>
+        <div class="component-grid">
+            <div class="component-preview">
+                <div class="component-label">Online</div>
+                <div class="status-indicator online">
+                    <i class="fas fa-circle"></i> Online
+                </div>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Offline</div>
+                <div class="status-indicator offline">
+                    <i class="fas fa-circle"></i> Offline
+                </div>
+            </div>
+            <div class="component-preview">
+                <div class="component-label">Busy</div>
+                <div class="status-indicator busy">
+                    <i class="fas fa-circle"></i> Ocupado
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- CARDS -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-rectangle-landscape"></i> Cards
+        </div>
+        <div class="card">
+            <div class="card-header">
+                <h3>Título do Card</h3>
+                <button class="btn btn-secondary">Ação</button>
+            </div>
+            <div class="card-body">
+                <p>Este é um exemplo de card com header e body. Use para agrupar conteúdo relacionado.</p>
+                <div class="dashboard-row">
+                    <span>Métrica 1</span>
+                    <strong style="color: #0066FF;">123</strong>
+                </div>
+                <div class="dashboard-row">
+                    <span>Métrica 2</span>
+                    <strong style="color: #00D084;">456</strong>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- DASHBOARD CARDS -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-chart-simple"></i> Dashboard Cards
+        </div>
+        <div class="dashboard-grid">
+            <div class="dashboard-card">
+                <div class="icon"><i class="fas fa-users"></i></div>
+                <strong>1,234</strong>
+                <span>Usuários Ativos</span>
+            </div>
+            <div class="dashboard-card">
+                <div class="icon"><i class="fas fa-tasks"></i></div>
+                <strong>567</strong>
+                <span>Tarefas</span>
+            </div>
+            <div class="dashboard-card">
+                <div class="icon"><i class="fas fa-chart-line"></i></div>
+                <strong>+23%</strong>
+                <span>Crescimento</span>
+            </div>
+            <div class="dashboard-card">
+                <div class="icon"><i class="fas fa-clock"></i></div>
+                <strong>2.5h</strong>
+                <span>Tempo Médio</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- INPUTS E FORMS -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-keyboard"></i> Inputs e Forms
+        </div>
+        <div class="card">
+            <div class="card-header">
+                <h3>Exemplo de Formulário</h3>
+            </div>
+            <div class="card-body" style="padding: var(--spacing-lg);">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Nome</label>
+                        <input type="text" placeholder="Digite seu nome">
+                    </div>
+                    <div class="form-group">
+                        <label>Email</label>
+                        <input type="email" placeholder="seu@email.com">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Descrição</label>
+                    <textarea placeholder="Descreva aqui..." rows="4"></textarea>
+                </div>
+                <div class="form-group">
+                    <label>Selecione uma opção</label>
+                    <select>
+                        <option>Opção 1</option>
+                        <option>Opção 2</option>
+                        <option>Opção 3</option>
+                    </select>
+                </div>
+                <div style="display: flex; gap: 12px;">
+                    <button class="btn btn-primary">Enviar</button>
+                    <button class="btn btn-secondary">Cancelar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- STATUS BOXES -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-square-poll-horizontal"></i> Status Boxes
+        </div>
+        <div class="component-grid">
+            <div>
+                <div class="component-label">Success</div>
+                <div class="status-box success show">
+                    <i class="fas fa-check-circle"></i> Operação concluída com sucesso!
+                </div>
+            </div>
+            <div>
+                <div class="component-label">Error</div>
+                <div class="status-box error show">
+                    <i class="fas fa-exclamation-circle"></i> Ocorreu um erro. Tente novamente.
+                </div>
+            </div>
+            <div>
+                <div class="component-label">Warning</div>
+                <div class="status-box warning show">
+                    <i class="fas fa-warning"></i> Atenção: você tem 3 dias de teste.
+                </div>
+            </div>
+            <div>
+                <div class="component-label">Info</div>
+                <div class="status-box info show">
+                    <i class="fas fa-info-circle"></i> Nova versão disponível.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- INFO BOXES -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-lightbulb"></i> Info Boxes
+        </div>
+        <div class="info">
+            <i class="fas fa-lightbulb"></i>
+            <div>
+                <strong>Dica:</strong> Você pode usar múltiplas sessões para processar mais grupos em paralelo e acelerar suas operações.
+            </div>
+        </div>
+    </div>
+
+    <!-- TABELAS -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-table"></i> Tabelas
+        </div>
+        <div class="sessions-table-shell">
+            <div class="sessions-table-head">
+                <span>ID</span>
+                <span>Nome</span>
+                <span>Status</span>
+                <span>Ação</span>
+            </div>
+            <div class="sessions-list">
+                <div>
+                    <span>001</span>
+                    <span>João Silva</span>
+                    <div class="status-indicator online"><i class="fas fa-circle"></i> Online</div>
+                    <button class="btn btn-secondary">Ver</button>
+                </div>
+                <div>
+                    <span>002</span>
+                    <span>Maria Santos</span>
+                    <div class="status-indicator offline"><i class="fas fa-circle"></i> Offline</div>
+                    <button class="btn btn-secondary">Ver</button>
+                </div>
+                <div>
+                    <span>003</span>
+                    <span>Carlos Mendes</span>
+                    <div class="status-indicator busy"><i class="fas fa-circle"></i> Ocupado</div>
+                    <button class="btn btn-secondary">Ver</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- PROCESS LIST -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-list-check"></i> Process List
+        </div>
+        <div class="process-list">
+            <div class="process-item">
+                <div>
+                    <div class="process-item-name">Extração do Grupo #1</div>
+                    <small style="color: #94A3B8;">Processando...</small>
+                </div>
+                <div class="process-item-status">45%</div>
+            </div>
+            <div class="process-item">
+                <div>
+                    <div class="process-item-name">Adição de Membros #2</div>
+                    <small style="color: #94A3B8;">Concluído</small>
+                </div>
+                <div class="process-item-status" style="background: rgba(0, 208, 132, 0.2); color: #00D084;">
+                    ✓ OK
+                </div>
+            </div>
+            <div class="process-item">
+                <div>
+                    <div class="process-item-name">Aquecimento #3</div>
+                    <small style="color: #94A3B8;">Aguardando...</small>
+                </div>
+                <div class="process-item-status" style="background: rgba(255, 149, 0, 0.2); color: #FF9500;">
+                    ⏳ Pendente
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- UTILITY CLASSES -->
+    <div class="section">
+        <div class="section-title">
+            <i class="fas fa-wand-magic-sparkles"></i> Classes Utilitárias
+        </div>
+        <div class="card">
+            <div class="card-header">
+                <h3>Exemplos de Classes Rápidas</h3>
+            </div>
+            <div class="card-body" style="padding: var(--spacing-lg);">
+                <div class="mb-lg">
+                    <code>.flex-between</code> - Flex com espaço entre:
+                    <div class="flex-between gap-md" style="margin-top: 8px; padding: 12px; background: rgba(0, 102, 255, 0.1); border-radius: 8px;">
+                        <span>Esquerda</span>
+                        <span style="color: #0066FF; font-weight: 600;">Direita</span>
+                    </div>
+                </div>
+
+                <div class="mb-lg">
+                    <code>.text-primary</code> <code>.text-success</code> <code>.text-warning</code> <code>.text-danger</code>:
+                    <div style="margin-top: 8px; display: flex; gap: 12px;">
+                        <span class="text-primary">Primário</span>
+                        <span class="text-success">Sucesso</span>
+                        <span class="text-warning">Aviso</span>
+                        <span class="text-danger">Erro</span>
+                    </div>
+                </div>
+
+                <div class="mb-lg">
+                    <code>.mt-sm .mt-md .mt-lg</code> - Margens superiores
+                    <div style="margin-top: 8px;">
+                        <div class="mt-sm" style="padding: 8px; background: rgba(0, 102, 255, 0.1); border-radius: 4px; font-size: 12px;">Pequena margem (mt-sm)</div>
+                        <div class="mt-lg" style="padding: 8px; background: rgba(0, 102, 255, 0.1); border-radius: 4px; font-size: 12px;">Grande margem (mt-lg)</div>
+                    </div>
+                </div>
+
+                <div>
+                    <code>.p-sm .p-md .p-lg</code> - Paddings internos
+                    <div style="margin-top: 8px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
+                        <div class="p-sm" style="background: rgba(0, 102, 255, 0.1); border-radius: 4px; font-size: 11px; text-align: center;">p-sm</div>
+                        <div class="p-md" style="background: rgba(0, 102, 255, 0.1); border-radius: 4px; font-size: 11px; text-align: center;">p-md</div>
+                        <div class="p-lg" style="background: rgba(0, 102, 255, 0.1); border-radius: 4px; font-size: 11px; text-align: center;">p-lg</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- FOOTER -->
+    <div style="text-align: center; margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--text-tertiary);">
+        <p>🎨 Galeria de Componentes - Novo Design Profissional</p>
+        <p style="font-size: 12px;">Todos os componentes têm animações, hover states e são totalmente responsivos</p>
+    </div>
+
+</body>
+</html>
